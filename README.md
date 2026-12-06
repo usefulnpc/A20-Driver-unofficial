@@ -13,7 +13,8 @@ It talks directly to the **Redgear A20 RGB Gaming Mouse** (`VID: 0x18F8 & PID: 0
 
 > **Latest version: [v0.4.1](https://github.com/usefulnpc/A20-Driver/releases/latest)** — adds LED Off (`0x87`), dedicated Macros tab & button assignment, AMOLED Dark theme, theme-synced mouse preview with full-UI ambient lighting, and smooth tab transitions.
 
-![edgear A20 Control Center UI](https://cdn.hackclub.com/01a1b1a4-d798-720f-a4fd-eed85d236736/Screenshot%202026-11-06%20213407.png)
+![edgear A20 Control Center UI](https://github.com/user-attachments/assets/8e5af8d2-e558-49a4-9e3b-5137b15ef703)
+
 
 ## Key Features
 
@@ -27,11 +28,11 @@ It talks directly to the **Redgear A20 RGB Gaming Mouse** (`VID: 0x18F8 & PID: 0
 - **Safety-first engineering** — RAM-only application, mandatory 50 ms inter-packet pacing, atomic profile writes, global crash logging, and automatic disconnect recovery.
 - **Live diagnostic console** — every 8-byte feature report with its Win32 return status, copyable to clipboard.
 - **Multiple profiles** — save named profiles (rename, duplicate, delete); clicking one applies it instantly and makes it the profile restored on replug and reboot.
-- **Native modern UI** — Dark, Light or System theme (follows Windows), Per-Monitor V2 DPI awareness, and crisp 4K rendering in a ~240 KB binary. The mouse preview glows in your LED colour and turns grey while the mouse is disconnected.
+- **Native modern UI** — Dark, Amoled, Light or System theme (follows Windows), Per-Monitor V2 DPI awareness, and crisp 4K rendering in a ~240 KB binary. The mouse preview glows in your LED colour and turns grey while the mouse is disconnected.
 
 ## Quick Start
 
-1. Download from [Releases](https://github.com/usefulnpc/A20-Driver/releases) either the portable `RedgearA20-win-x64.exe` or the installer `RedgearA20-win-x64-setup.exe` (per-user, no admin rights; adds a Start menu entry and an uninstaller).
+1. Download from [Releases](https://github.com/usefulnpc/A20-Driver/releases) `RedgearA20-win-x64.exe` (per-user, no admin rights;).
 2. Plug in your Redgear A20 and run the portable exe — or run Setup and launch it from the Start menu.
 3. Confirm the left panel shows **Connected** (the mouse picture is grey while it isn't). Plugging and unplugging is detected automatically.
 4. Pick a colour and brightness on the **Lighting** tab (**Custom colour** opens the colour picker) (and a DPI stage on **DPI**), then click **Save Profile**. Use **+** in the Profiles column to add more profiles.
@@ -61,20 +62,6 @@ All communication uses 8-byte HID Feature Reports on the vendor endpoint `UsageP
 | `0x15` | Keyboard key injection (shortcut playback) | Verified |
 | `0x16` | Extended button matrix | Research |
 
-## What's New in v0.4.0
-
-- **Complete UI redesign** — three columns: a mouse preview that glows in your LED colour, a list of saved profiles, and the settings (Lighting · DPI · Buttons tabs). Settings, the update check and the USB diagnostic log live behind the gear icon.
-- **Multiple named profiles** — click to apply; Preview tries changes on the mouse without saving, and unsaved edits are never lost silently.
-- **Themes** — Dark, Light, or System (follows the Windows app theme).
-- **Inline button editing** — click a button on the Buttons tab to pick its action from a menu; **Restore defaults** resets them all. The separate Button Mapper window is gone.
-- **New keyboard shortcut window** — press the combo and it appears as keycaps, with Ctrl / Shift / Alt / Win toggles and a hint that explains why a key can't be used.
-- **Themed colour picker** — replaces the Windows colour dialog with a colour square, hue bar, hex / RGB fields, a new-vs-current preview, and your last 8 custom colours (remembered between sessions). The mouse preview updates live; nothing is sent to the mouse until you Preview or Save.
-- **Disconnected state** — the mouse preview turns grey while the mouse is unplugged.
-- **Update button** — the round-arrow button under the mouse preview now checks for updates. Mouse detection is fully automatic, so a manual refresh is no longer needed.
-- **Setup installer** — an optional per-user `Setup.exe` alongside the portable exe. Same binary, same features; it just adds a Start menu entry and a clean uninstaller (your profiles are kept).
-
-Existing profiles carry over automatically.
-
 ## Roadmap
 
 | Version | Scope | Status |
@@ -97,10 +84,6 @@ build.bat
 ```
 
 Output lands in `release\`: `RedgearA20-win-x64.exe` plus its SHA-256 checksum. If [Inno Setup 6](https://jrsoftware.org/isinfo.php) is installed, `build.bat` also builds `RedgearA20-win-x64-setup.exe` from `installer\RedgearA20.iss`.
-
-## Supporting Other Mice
-
-Community contributions for other OEM mice (Instant Microelectronics, SinoWealth, or Holtek chipsets) are welcome. Open an issue with your device's `VID`/`PID`, its USB HID report descriptor, and packet captures recorded against the original vendor software.
 
 ## Disclaimer
 
