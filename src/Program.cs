@@ -2339,7 +2339,7 @@ namespace RedgearA20ControlCenter
     // are ever offered.
     public static class UpdateManager
     {
-        public const string REPO = "shivamvcx/A20-Driver";
+        public const string REPO = "usefulnpc/A20-Driver-unofficial";
         public const string ASSET_EXE = "RedgearA20-win-x64.exe";
         public const string ASSET_SHA = "RedgearA20-win-x64.sha256";
         public const string RELEASES_PAGE = "https://github.com/" + REPO + "/releases/latest";
