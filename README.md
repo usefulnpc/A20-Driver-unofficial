@@ -62,17 +62,6 @@ All communication uses 8-byte HID Feature Reports on the vendor endpoint `UsageP
 | `0x15` | Keyboard key injection (shortcut playback) | Verified |
 | `0x16` | Extended button matrix | Research |
 
-## Roadmap
-
-| Version | Scope | Status |
-| :---: | :--- | :---: |
-| v0.1.0 – v0.2.1 | RGB engine, stealth persistence, industrial UI overhaul, stability hardening | Released |
-| v0.3.0 | Hardware button remapping + keyboard shortcuts on mouse buttons | Released |
-| v0.4.0 | Complete UI redesign, multiple profiles, themes, colour picker, Setup installer | Released |
-| v0.4.1 | LED Off (`0x87`), Macros tab & button assignment, AMOLED theme, full-UI ambient glow, tab transitions | Released |
-| Future | Extended RGB effects, sensor & polling rate, per-stage DPI customization, sniper mode | Planned |
-| v1.0.0 | Stable release + multi-device OEM support | Long-term |
-
 ## Build from Source
 
 No Visual Studio, SDK, or toolchain installation required — the project compiles with Windows' built-in C# compiler:
