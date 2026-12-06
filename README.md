@@ -1,6 +1,6 @@
 # Redgear A20 Control Center
 
-[![Download Executable](https://img.shields.io/badge/Download%20.exe-v0.4.1-success)](https://github.com/usefulnpc/A20-Driver/releases)
+[![Download Executable](https://img.shields.io/badge/Download%20.exe-v0.4.1-success)](https://github.com/usefulnpc/A20-Driver-unofficial/releases)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 [![Platform: Windows x64](https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20(64--bit)-0078D6.svg)](https://microsoft.com)
 [![Architecture: C# WinForms](https://img.shields.io/badge/Architecture-C%23%20WinForms-239120.svg)](src/Program.cs)
@@ -11,7 +11,7 @@
 
 It talks directly to the **Redgear A20 RGB Gaming Mouse** (`VID: 0x18F8 & PID: 0x0FC0`) and its Instant A704 microcontroller over USB HID Feature Reports.
 
-> **Latest version: [v0.4.1](https://github.com/usefulnpc/A20-Driver/releases/latest)** — adds LED Off (`0x87`), dedicated Macros tab & button assignment, AMOLED Dark theme, theme-synced mouse preview with full-UI ambient lighting, and smooth tab transitions.
+> **Latest version: [v0.4.1](https://github.com/usefulnpc/A20-Driver-unofficial/releases/latest)** — adds LED Off (`0x87`), dedicated Macros tab & button assignment, AMOLED Dark theme, theme-synced mouse preview with full-UI ambient lighting, and smooth tab transitions.
 
 ![edgear A20 Control Center UI](https://github.com/user-attachments/assets/8e5af8d2-e558-49a4-9e3b-5137b15ef703)
 
@@ -32,7 +32,7 @@ It talks directly to the **Redgear A20 RGB Gaming Mouse** (`VID: 0x18F8 & PID: 0
 
 ## Quick Start
 
-1. Download from [Releases](https://github.com/usefulnpc/A20-Driver/releases) `RedgearA20-win-x64.exe` (per-user, no admin rights;).
+1. Download from [Releases](https://github.com/usefulnpc/A20-Driver-unofficial/releases) `RedgearA20-win-x64.exe` (per-user, no admin rights;).
 2. Plug in your Redgear A20 and run the portable exe — or run Setup and launch it from the Start menu.
 3. Confirm the left panel shows **Connected** (the mouse picture is grey while it isn't). Plugging and unplugging is detected automatically.
 4. Pick a colour and brightness on the **Lighting** tab (**Custom colour** opens the colour picker) (and a DPI stage on **DPI**), then click **Save Profile**. Use **+** in the Profiles column to add more profiles.
