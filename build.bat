@@ -1,6 +1,6 @@
 @echo off
 echo ===================================================================
-echo   Building Redgear A20 Control Center v0.4.0 (64-bit Windows)
+echo   Building Redgear A20 Control Center v0.4.1 (64-bit Windows)
 echo ===================================================================
 echo.
 

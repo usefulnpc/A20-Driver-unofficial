@@ -1,17 +1,17 @@
 # Redgear A20 Control Center
 
-[![Download Executable](https://img.shields.io/badge/Download%20.exe-v0.4.0-success)](https://github.com/shivamvcx/A20-Driver/releases)
+[![Download Executable](https://img.shields.io/badge/Download%20.exe-v0.4.1-success)](https://github.com/usefulnpc/A20-Driver/releases)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 [![Platform: Windows x64](https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20(64--bit)-0078D6.svg)](https://microsoft.com)
 [![Architecture: C# WinForms](https://img.shields.io/badge/Architecture-C%23%20WinForms-239120.svg)](src/Program.cs)
-[![Executable Size](https://img.shields.io/badge/Binary%20Size-~240%20KB-orange.svg)](#build-from-source)
+[![Executable Size](https://img.shields.io/badge/Binary%20Size-~280%20KB-orange.svg)](#build-from-source)
 [![Zero Dependencies](https://img.shields.io/badge/Dependencies-Zero%20(Pure%20Win32)-success.svg)](#disclaimer)
 
-**Open-source Redgear A20 software for Windows** — a lightweight replacement for the official Redgear A20 gaming mouse driver. Control **RGB lighting, brightness, DPI, button remapping and keyboard shortcuts** from a single lightweight `.exe`: no background services, no telemetry. Run it portable, or use the optional `Setup.exe` to install it per-user — both are the exact same program with identical features.
+**Open-source Redgear A20 software for Windows** — a lightweight replacement for the official Redgear A20 gaming mouse driver. Control **RGB lighting (including LED Off), brightness, DPI, button remapping, keyboard shortcuts, and macros** from a single lightweight `.exe`: no background services, no telemetry. Run it portable, or use the optional `Setup.exe` to install it per-user — both are the exact same program with identical features.
 
 It talks directly to the **Redgear A20 RGB Gaming Mouse** (`VID: 0x18F8 & PID: 0x0FC0`) and its Instant A704 microcontroller over USB HID Feature Reports.
 
-> **Latest version: [v0.4.0](https://github.com/shivamvcx/A20-Driver/releases/latest)** — complete UI redesign, multiple saved profiles, light/dark themes, a new colour picker and a Setup installer ([details](#whats-new-in-v040)).
+> **Latest version: [v0.4.1](https://github.com/usefulnpc/A20-Driver/releases/latest)** — adds LED Off (`0x87`), dedicated Macros tab & button assignment, AMOLED Dark theme, theme-synced mouse preview with full-UI ambient lighting, and smooth tab transitions.
 
 ![edgear A20 Control Center UI](https://cdn.hackclub.com/01a1b1a4-d798-720f-a4fd-eed85d236736/Screenshot%202026-11-06%20213407.png)
 
@@ -31,7 +31,7 @@ It talks directly to the **Redgear A20 RGB Gaming Mouse** (`VID: 0x18F8 & PID: 0
 
 ## Quick Start
 
-1. Download from [Releases](https://github.com/shivamvcx/A20-Driver/releases) either the portable `RedgearA20-win-x64.exe` or the installer `RedgearA20-win-x64-setup.exe` (per-user, no admin rights; adds a Start menu entry and an uninstaller).
+1. Download from [Releases](https://github.com/usefulnpc/A20-Driver/releases) either the portable `RedgearA20-win-x64.exe` or the installer `RedgearA20-win-x64-setup.exe` (per-user, no admin rights; adds a Start menu entry and an uninstaller).
 2. Plug in your Redgear A20 and run the portable exe — or run Setup and launch it from the Start menu.
 3. Confirm the left panel shows **Connected** (the mouse picture is grey while it isn't). Plugging and unplugging is detected automatically.
 4. Pick a colour and brightness on the **Lighting** tab (**Custom colour** opens the colour picker) (and a DPI stage on **DPI**), then click **Save Profile**. Use **+** in the Profiles column to add more profiles.
@@ -82,6 +82,7 @@ Existing profiles carry over automatically.
 | v0.1.0 – v0.2.1 | RGB engine, stealth persistence, industrial UI overhaul, stability hardening | Released |
 | v0.3.0 | Hardware button remapping + keyboard shortcuts on mouse buttons | Released |
 | v0.4.0 | Complete UI redesign, multiple profiles, themes, colour picker, Setup installer | Released |
+| v0.4.1 | LED Off (`0x87`), Macros tab & button assignment, AMOLED theme, full-UI ambient glow, tab transitions | Released |
 | Future | Extended RGB effects, sensor & polling rate, per-stage DPI customization, sniper mode | Planned |
 | v1.0.0 | Stable release + multi-device OEM support | Long-term |
 
@@ -90,7 +91,7 @@ Existing profiles carry over automatically.
 No Visual Studio, SDK, or toolchain installation required — the project compiles with Windows' built-in C# compiler:
 
 ```cmd
-git clone https://github.com/shivamvcx/A20-Driver
+git clone https://github.com/usefulnpc/A20-Driver
 cd A20-Driver
 build.bat
 ```
@@ -109,7 +110,11 @@ Community contributions for other OEM mice (Instant Microelectronics, SinoWealth
 
 ## Author
 
-**Shivam** ([@shivamvcx](https://github.com/shivamvcx)) — reverse-engineered the USB protocol, validated every packet and guardrail on physical hardware, and used AI coding agents for implementation acceleration and documentation. Everything was reviewed, debugged, and verified against the real device.
+**usefulnpc** ([@usefulnpc](https://github.com/usefulnpc)) — added LED Off (`0x87`), the Macros editor and button assignment engine, AMOLED Dark theme, theme-synced mouse preview with full-UI ambient lighting, and smooth tab transitions.
+
+## Original Credits
+
+**Shivam** ([@shivamvcx](https://github.com/shivamvcx)) — creator of the original [A20-Driver](https://github.com/shivamvcx/A20-Driver) project; reverse-engineered the USB protocol, validated every packet and guardrail on physical hardware, and designed the Control Center architecture.
 
 ## License
 

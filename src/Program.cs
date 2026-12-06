@@ -21,8 +21,8 @@ using Microsoft.Win32.SafeHandles;
 [assembly: AssemblyDescription("Open-Source Hardware Control Utility for Redgear A20")]
 [assembly: AssemblyProduct("Redgear A20 Control Center")]
 [assembly: AssemblyCopyright("Copyright (c) 2026 Redgear A20 Open Driver Project Contributors")]
-[assembly: AssemblyVersion("0.4.0.0")]
-[assembly: AssemblyFileVersion("0.4.0.0")]
+[assembly: AssemblyVersion("0.4.1.0")]
+[assembly: AssemblyFileVersion("0.4.1.0")]
 
 namespace RedgearA20ControlCenter
 {
@@ -325,6 +325,7 @@ namespace RedgearA20ControlCenter
     {
         public Color Color;
         public int Brightness;
+        public bool LedOff;
         public byte ActiveDpiIndex;
         public byte DpiMask;
         public bool CommitToFlash;
@@ -621,17 +622,479 @@ namespace RedgearA20ControlCenter
         }
     }
 
-    // Host-assisted keyboard shortcuts (hardware-verified by probe, Nov 2026).
+    public enum MacroStepKind
+    {
+        KeyCombo = 0,
+        KeyDown = 1,
+        KeyUp = 2,
+        Delay = 3,
+        MouseClick = 4,
+        MouseDown = 5,
+        MouseUp = 6
+    }
+
+    public enum MacroMouseButton
+    {
+        Left = 0,
+        Right = 1,
+        Middle = 2,
+        Back = 3,
+        Forward = 4
+    }
+
+    public enum MacroRepeatMode
+    {
+        Once = 0,
+        WhileHeld = 1,
+        Toggle = 2
+    }
+
+    public class MacroStep
+    {
+        public const int MIN_DELAY_MS = 10;
+        public const int MAX_DELAY_MS = 60000;
+
+        public MacroStepKind Kind;
+        public byte Mods;
+        public byte Vk;
+        public int DelayMs = 50;
+        public MacroMouseButton MouseButton = MacroMouseButton.Left;
+
+        public MacroStep Clone()
+        {
+            return new MacroStep
+            {
+                Kind = Kind,
+                Mods = Mods,
+                Vk = Vk,
+                DelayMs = DelayMs,
+                MouseButton = MouseButton
+            };
+        }
+
+        public bool IsValid()
+        {
+            switch (Kind)
+            {
+                case MacroStepKind.KeyCombo:
+                case MacroStepKind.KeyDown:
+                case MacroStepKind.KeyUp:
+                    return KeyShortcuts.IsAllowed(new KeyShortcut(Mods, Vk));
+                case MacroStepKind.Delay:
+                    return DelayMs >= MIN_DELAY_MS && DelayMs <= MAX_DELAY_MS;
+                case MacroStepKind.MouseClick:
+                case MacroStepKind.MouseDown:
+                case MacroStepKind.MouseUp:
+                    return Enum.IsDefined(typeof(MacroMouseButton), MouseButton);
+                default:
+                    return false;
+            }
+        }
+
+        public static string MouseButtonName(MacroMouseButton btn)
+        {
+            switch (btn)
+            {
+                case MacroMouseButton.Left: return "Left";
+                case MacroMouseButton.Right: return "Right";
+                case MacroMouseButton.Middle: return "Middle";
+                case MacroMouseButton.Back: return "Back";
+                case MacroMouseButton.Forward: return "Forward";
+                default: return "Mouse";
+            }
+        }
+
+        public string Describe()
+        {
+            string keyText = KeyShortcuts.Describe(new KeyShortcut(Mods, Vk));
+            switch (Kind)
+            {
+                case MacroStepKind.KeyCombo: return "Key Press: " + keyText;
+                case MacroStepKind.KeyDown: return "Key Down: " + keyText;
+                case MacroStepKind.KeyUp: return "Key Up: " + keyText;
+                case MacroStepKind.Delay: return "Delay: " + DelayMs + " ms";
+                case MacroStepKind.MouseClick: return "Mouse Click: " + MouseButtonName(MouseButton);
+                case MacroStepKind.MouseDown: return "Mouse Down: " + MouseButtonName(MouseButton);
+                case MacroStepKind.MouseUp: return "Mouse Up: " + MouseButtonName(MouseButton);
+                default: return "Unknown";
+            }
+        }
+
+        public string ToToken()
+        {
+            switch (Kind)
+            {
+                case MacroStepKind.KeyCombo: return "KC:" + Mods.ToString("X2") + ":" + Vk.ToString("X2");
+                case MacroStepKind.KeyDown: return "KD:" + Mods.ToString("X2") + ":" + Vk.ToString("X2");
+                case MacroStepKind.KeyUp: return "KU:" + Mods.ToString("X2") + ":" + Vk.ToString("X2");
+                case MacroStepKind.Delay: return "DL:" + Math.Max(MIN_DELAY_MS, Math.Min(MAX_DELAY_MS, DelayMs));
+                case MacroStepKind.MouseClick: return "MC:" + (int)MouseButton;
+                case MacroStepKind.MouseDown: return "MD:" + (int)MouseButton;
+                case MacroStepKind.MouseUp: return "MU:" + (int)MouseButton;
+                default: return "";
+            }
+        }
+
+        public static bool TryParse(string token, out MacroStep step)
+        {
+            step = null;
+            if (string.IsNullOrWhiteSpace(token)) return false;
+            string t = token.Trim();
+            Match mk = Regex.Match(t, "^(KC|KD|KU):([0-9A-Fa-f]{2}):([0-9A-Fa-f]{2})$");
+            if (mk.Success)
+            {
+                MacroStepKind k = mk.Groups[1].Value == "KC" ? MacroStepKind.KeyCombo :
+                    (mk.Groups[1].Value == "KD" ? MacroStepKind.KeyDown : MacroStepKind.KeyUp);
+                byte mods = Convert.ToByte(mk.Groups[2].Value, 16);
+                byte vk = Convert.ToByte(mk.Groups[3].Value, 16);
+                MacroStep cand = new MacroStep { Kind = k, Mods = mods, Vk = vk };
+                if (!cand.IsValid()) return false;
+                step = cand;
+                return true;
+            }
+            Match md = Regex.Match(t, "^DL:(\\d+)$");
+            if (md.Success)
+            {
+                int ms;
+                if (!int.TryParse(md.Groups[1].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out ms)) return false;
+                ms = Math.Max(MIN_DELAY_MS, Math.Min(MAX_DELAY_MS, ms));
+                step = new MacroStep { Kind = MacroStepKind.Delay, DelayMs = ms };
+                return true;
+            }
+            Match mm = Regex.Match(t, "^(MC|MD|MU):(\\d+)$");
+            if (mm.Success)
+            {
+                int b;
+                if (!int.TryParse(mm.Groups[2].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out b)) return false;
+                if (!Enum.IsDefined(typeof(MacroMouseButton), b)) return false;
+                MacroStepKind k = mm.Groups[1].Value == "MC" ? MacroStepKind.MouseClick :
+                    (mm.Groups[1].Value == "MD" ? MacroStepKind.MouseDown : MacroStepKind.MouseUp);
+                step = new MacroStep { Kind = k, MouseButton = (MacroMouseButton)b };
+                return true;
+            }
+            return false;
+        }
+    }
+
+    public class MacroDefinition
+    {
+        public const int MAX_NAME_LENGTH = 32;
+        public const int MAX_STEPS = 128;
+
+        public string Id;
+        public string Name = "Macro 1";
+        public MacroRepeatMode RepeatMode = MacroRepeatMode.Once;
+        public List<MacroStep> Steps = new List<MacroStep>();
+
+        public bool IsValid()
+        {
+            return Steps != null && Steps.Count > 0;
+        }
+
+        public MacroDefinition Clone()
+        {
+            MacroDefinition c = new MacroDefinition();
+            c.Id = Id;
+            c.Name = Name;
+            c.RepeatMode = RepeatMode;
+            c.Steps = new List<MacroStep>();
+            if (Steps != null)
+            {
+                for (int i = 0; i < Steps.Count; i++) c.Steps.Add(Steps[i].Clone());
+            }
+            return c;
+        }
+
+        public string DescribeMode()
+        {
+            switch (RepeatMode)
+            {
+                case MacroRepeatMode.WhileHeld: return "Repeat while held";
+                case MacroRepeatMode.Toggle: return "Toggle on/off";
+                default: return "Run once";
+            }
+        }
+
+        public string DescribeSummary()
+        {
+            int count = Steps != null ? Steps.Count : 0;
+            return count + (count == 1 ? " step" : " steps") + " · " + DescribeMode();
+        }
+
+        public static MacroDefinition LoadFrom(string file)
+        {
+            MacroDefinition m = new MacroDefinition();
+            try
+            {
+                if (!File.Exists(file)) return m;
+                string json = File.ReadAllText(file, Encoding.UTF8);
+                Match mId = Regex.Match(json, "\"MacroId\"\\s*:\\s*\"([0-9A-Fa-f]{8,32})\"");
+                if (mId.Success) m.Id = mId.Groups[1].Value.ToLowerInvariant();
+                Match mName = Regex.Match(json, "\"MacroName\"\\s*:\\s*\"([^\"]*)\"");
+                if (mName.Success)
+                {
+                    string n = AppProfile.SanitizeName(mName.Groups[1].Value);
+                    if (n.Length > 0) m.Name = n;
+                }
+                Match mMode = Regex.Match(json, "\"RepeatMode\"\\s*:\\s*(\\d+)");
+                if (mMode.Success)
+                {
+                    int mv;
+                    if (int.TryParse(mMode.Groups[1].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out mv) &&
+                        Enum.IsDefined(typeof(MacroRepeatMode), mv))
+                    {
+                        m.RepeatMode = (MacroRepeatMode)mv;
+                    }
+                }
+                Match mSteps = Regex.Match(json, "\"Steps\"\\s*:\\s*\\[(.*?)\\]", RegexOptions.Singleline);
+                if (mSteps.Success)
+                {
+                    MatchCollection items = Regex.Matches(mSteps.Groups[1].Value, "\"([^\"]+)\"");
+                    for (int i = 0; i < items.Count && m.Steps.Count < MAX_STEPS; i++)
+                    {
+                        MacroStep st;
+                        if (MacroStep.TryParse(items[i].Groups[1].Value, out st)) m.Steps.Add(st);
+                    }
+                }
+            }
+            catch { }
+            return m;
+        }
+
+        public bool SaveTo(string file, out string error)
+        {
+            error = null;
+            string tmpFile = null;
+            try
+            {
+                string dir = Path.GetDirectoryName(file);
+                if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir)) Directory.CreateDirectory(dir);
+
+                string name = AppProfile.SanitizeName(Name);
+                if (name.Length == 0) name = "Macro";
+                string id = (!string.IsNullOrEmpty(Id) && Regex.IsMatch(Id, "^[0-9a-fA-F]{8,32}$")) ? Id.ToLowerInvariant() : ProfileLibrary.NewId();
+                Id = id;
+
+                StringBuilder sb = new StringBuilder();
+                if (Steps != null)
+                {
+                    int count = Math.Min(Steps.Count, MAX_STEPS);
+                    for (int i = 0; i < count; i++)
+                    {
+                        if (Steps[i] == null || !Steps[i].IsValid()) continue;
+                        if (sb.Length > 0) sb.Append(",\n    ");
+                        sb.Append("\"").Append(Steps[i].ToToken()).Append("\"");
+                    }
+                }
+
+                string json = string.Format("{{\n  \"MacroId\": \"{0}\",\n  \"MacroName\": \"{1}\",\n  \"RepeatMode\": {2},\n  \"Steps\": [\n    {3}\n  ]\n}}\n",
+                    id, name, (int)RepeatMode, sb.ToString());
+
+                tmpFile = file + ".tmp";
+                File.WriteAllText(tmpFile, json, Encoding.UTF8);
+                if (File.Exists(file))
+                {
+                    try { File.Replace(tmpFile, file, null); }
+                    catch { File.Copy(tmpFile, file, true); File.Delete(tmpFile); }
+                }
+                else
+                {
+                    File.Move(tmpFile, file);
+                }
+                return true;
+            }
+            catch (Exception ex)
+            {
+                error = ex.Message;
+                if (!string.IsNullOrEmpty(tmpFile))
+                {
+                    try { if (File.Exists(tmpFile)) File.Delete(tmpFile); } catch { }
+                }
+                return false;
+            }
+        }
+    }
+
+    public class MacroLibrary
+    {
+        public readonly List<MacroDefinition> Items = new List<MacroDefinition>();
+
+        public static string GetDir()
+        {
+            string dir = Path.Combine(Path.GetDirectoryName(AppProfile.GetProfilePath()), "macros");
+            if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
+            return dir;
+        }
+
+        private static string PathFor(string id)
+        {
+            return Path.Combine(GetDir(), id + ".json");
+        }
+
+        public static MacroLibrary Load()
+        {
+            MacroLibrary lib = new MacroLibrary();
+            try
+            {
+                foreach (string f in Directory.GetFiles(GetDir(), "*.json"))
+                {
+                    string id = Path.GetFileNameWithoutExtension(f).ToLowerInvariant();
+                    if (!Regex.IsMatch(id, "^[0-9a-f]{8,32}$")) continue;
+                    MacroDefinition m = MacroDefinition.LoadFrom(f);
+                    m.Id = id;
+                    lib.Items.Add(m);
+                }
+            }
+            catch { }
+            lib.Items.Sort(delegate(MacroDefinition a, MacroDefinition b) { return string.CompareOrdinal(a.Id, b.Id); });
+            return lib;
+        }
+
+        public MacroDefinition Find(string id)
+        {
+            if (string.IsNullOrEmpty(id)) return null;
+            for (int i = 0; i < Items.Count; i++) if (string.Equals(Items[i].Id, id, StringComparison.OrdinalIgnoreCase)) return Items[i];
+            return null;
+        }
+
+        public int IndexOf(string id)
+        {
+            if (string.IsNullOrEmpty(id)) return -1;
+            for (int i = 0; i < Items.Count; i++) if (string.Equals(Items[i].Id, id, StringComparison.OrdinalIgnoreCase)) return i;
+            return -1;
+        }
+
+        public string UniqueName(string baseName)
+        {
+            for (int n = 1; n < 1000; n++)
+            {
+                string candidate = AppProfile.SanitizeName(baseName + " " + n);
+                bool taken = false;
+                for (int i = 0; i < Items.Count; i++)
+                    if (string.Equals(Items[i].Name, candidate, StringComparison.OrdinalIgnoreCase)) { taken = true; break; }
+                if (!taken) return candidate;
+            }
+            return baseName;
+        }
+
+        public bool Write(MacroDefinition m, out string error)
+        {
+            if (string.IsNullOrEmpty(m.Id)) m.Id = ProfileLibrary.NewId();
+            return m.SaveTo(PathFor(m.Id), out error);
+        }
+
+        public bool Add(MacroDefinition m, out string error)
+        {
+            if (string.IsNullOrEmpty(m.Id)) m.Id = ProfileLibrary.NewId();
+            Items.Add(m);
+            return Write(m, out error);
+        }
+
+        public void Delete(string id)
+        {
+            int i = IndexOf(id);
+            if (i >= 0) Items.RemoveAt(i);
+            try { string f = PathFor(id); if (File.Exists(f)) File.Delete(f); } catch { }
+        }
+    }
+
+    public static class NativeInput
+    {
+        private const uint INPUT_MOUSE = 0;
+        private const uint MOUSEEVENTF_LEFTDOWN = 0x0002;
+        private const uint MOUSEEVENTF_LEFTUP = 0x0004;
+        private const uint MOUSEEVENTF_RIGHTDOWN = 0x0008;
+        private const uint MOUSEEVENTF_RIGHTUP = 0x0010;
+        private const uint MOUSEEVENTF_MIDDLEDOWN = 0x0020;
+        private const uint MOUSEEVENTF_MIDDLEUP = 0x0040;
+        private const uint MOUSEEVENTF_XDOWN = 0x0080;
+        private const uint MOUSEEVENTF_XUP = 0x0100;
+        private const uint XBUTTON1 = 0x0001;
+        private const uint XBUTTON2 = 0x0002;
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct MOUSEINPUT
+        {
+            public int dx;
+            public int dy;
+            public uint mouseData;
+            public uint dwFlags;
+            public uint time;
+            public IntPtr dwExtraInfo;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct KEYBDINPUT
+        {
+            public ushort wVk;
+            public ushort wScan;
+            public uint dwFlags;
+            public uint time;
+            public IntPtr dwExtraInfo;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct HARDWAREINPUT
+        {
+            public uint uMsg;
+            public ushort wParamL;
+            public ushort wParamH;
+        }
+
+        [StructLayout(LayoutKind.Explicit)]
+        private struct INPUTUNION
+        {
+            [FieldOffset(0)] public MOUSEINPUT mi;
+            [FieldOffset(0)] public KEYBDINPUT ki;
+            [FieldOffset(0)] public HARDWAREINPUT hi;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct INPUT
+        {
+            public uint type;
+            public INPUTUNION U;
+        }
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
+
+        public static void SendMouseButton(MacroMouseButton btn, bool down)
+        {
+            uint flags = 0;
+            uint data = 0;
+            switch (btn)
+            {
+                case MacroMouseButton.Left: flags = down ? MOUSEEVENTF_LEFTDOWN : MOUSEEVENTF_LEFTUP; break;
+                case MacroMouseButton.Right: flags = down ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_RIGHTUP; break;
+                case MacroMouseButton.Middle: flags = down ? MOUSEEVENTF_MIDDLEDOWN : MOUSEEVENTF_MIDDLEUP; break;
+                case MacroMouseButton.Back: flags = down ? MOUSEEVENTF_XDOWN : MOUSEEVENTF_XUP; data = XBUTTON1; break;
+                case MacroMouseButton.Forward: flags = down ? MOUSEEVENTF_XDOWN : MOUSEEVENTF_XUP; data = XBUTTON2; break;
+                default: return;
+            }
+            INPUT[] arr = new INPUT[1];
+            arr[0].type = INPUT_MOUSE;
+            arr[0].U.mi.dwFlags = flags;
+            arr[0].U.mi.mouseData = data;
+            SendInput(1, arr, Marshal.SizeOf(typeof(INPUT)));
+        }
+    }
+
+    // Host-assisted keyboard shortcuts and macros (hardware-verified by probe, Nov 2026).
     // A button bound to code 0x00 makes the mouse emit vendor input report [06, 0xF0+ID, 01=down /
-    // 80=up] on collection 0xFF00. On "down" we reply with Cmd 0x15 key-down then all-zero key-up,
-    // and the mouse types the combo as its own USB keyboard. No global hooks and no SendInput:
-    // we only read our own device's vendor channel.
+    // 80=up] on collection 0xFF00. On "down" we reply with Cmd 0x15 key injection (and optional
+    // SendInput mouse clicks for macros).
     public static class ShortcutEngine
     {
         private const int HOLD_MS = 50; // also the mandatory inter-packet pacing
 
         private static readonly object sync = new object();
+        private static readonly object macroSync = new object();
+        private static readonly Stopwatch hidClock = Stopwatch.StartNew();
+        private static long lastHidMs = -HOLD_MS;
         private static volatile Dictionary<byte, KeyShortcut> active = new Dictionary<byte, KeyShortcut>();
+        private static volatile Dictionary<byte, MacroDefinition> activeMacros = new Dictionary<byte, MacroDefinition>();
+        private static readonly Dictionary<byte, CancellationTokenSource> runningMacros = new Dictionary<byte, CancellationTokenSource>();
         private static volatile string writePath;
         private static volatile Thread reader;
         private static SafeFileHandle readHandle;
@@ -645,21 +1108,37 @@ namespace RedgearA20ControlCenter
             if (l != null) l(msg, col);
         }
 
-        // map = buttons the mouse RAM currently has bound to code 0x00. Empty map stops listening.
         public static void Configure(Dictionary<byte, KeyShortcut> map, string devicePath)
         {
-            string msg = StartOrStop(map, devicePath);
+            Configure(map, null, devicePath);
+        }
+
+        // map / macros = buttons the mouse RAM currently has bound to code 0x00. Empty maps stop listening.
+        public static void Configure(Dictionary<byte, KeyShortcut> map, Dictionary<byte, MacroDefinition> macros, string devicePath)
+        {
+            StopAllMacros();
+            string msg = StartOrStop(map, macros, devicePath);
             // Logged outside the lock: Log marshals to the UI thread, which may itself be waiting on it.
             if (msg != null) Report(msg, msg.StartsWith("Shortcut listener active") ? Color.FromArgb(140, 200, 255) : Color.FromArgb(255, 120, 120));
         }
 
-        private static string StartOrStop(Dictionary<byte, KeyShortcut> map, string devicePath)
+        private static string StartOrStop(Dictionary<byte, KeyShortcut> map, Dictionary<byte, MacroDefinition> macros, string devicePath)
         {
             lock (sync)
             {
                 active = map != null ? new Dictionary<byte, KeyShortcut>(map) : new Dictionary<byte, KeyShortcut>();
+                Dictionary<byte, MacroDefinition> mCopy = new Dictionary<byte, MacroDefinition>();
+                if (macros != null)
+                {
+                    foreach (KeyValuePair<byte, MacroDefinition> kv in macros)
+                    {
+                        if (kv.Value != null && kv.Value.IsValid()) mCopy[kv.Key] = kv.Value.Clone();
+                    }
+                }
+                activeMacros = mCopy;
                 writePath = devicePath;
-                if (active.Count == 0 || string.IsNullOrEmpty(devicePath))
+                int total = active.Count + activeMacros.Count;
+                if (total == 0 || string.IsNullOrEmpty(devicePath))
                 {
                     StopReader();
                     return null;
@@ -678,7 +1157,7 @@ namespace RedgearA20ControlCenter
                 reader.IsBackground = true;
                 reader.Name = "A20 shortcut listener";
                 reader.Start();
-                return string.Format("Shortcut listener active for {0} button(s).", active.Count);
+                return string.Format("Shortcut listener active for {0} button(s).", total);
             }
         }
 
@@ -697,15 +1176,20 @@ namespace RedgearA20ControlCenter
             }
         }
 
-        // Rebinds the listener to a (re)enumerated device without changing the shortcut map.
+        // Rebinds the listener to a (re)enumerated device without changing the shortcut/macro map.
         public static void Rebind(string devicePath)
         {
-            Configure(active, devicePath);
+            Configure(active, activeMacros, devicePath);
         }
 
         public static byte[] ActiveButtonIds()
         {
-            return new List<byte>(active.Keys).ToArray();
+            List<byte> ids = new List<byte>(active.Keys);
+            foreach (byte k in activeMacros.Keys)
+            {
+                if (!ids.Contains(k)) ids.Add(k);
+            }
+            return ids.ToArray();
         }
 
         // Ends on cancel or device removal; the next hotplug refresh calls Configure again.
@@ -718,7 +1202,12 @@ namespace RedgearA20ControlCenter
                 while (HidTransport.ReadFile(h, buf, len, out n, IntPtr.Zero))
                 {
                     if (reader != Thread.CurrentThread) break; // superseded by a newer listener
-                    if (n >= 3 && buf[0] == 0x06 && buf[1] > 0xF0 && buf[2] == 0x01) OnPress((byte)(buf[1] - 0xF0));
+                    if (n >= 3 && buf[0] == 0x06 && buf[1] > 0xF0)
+                    {
+                        byte id = (byte)(buf[1] - 0xF0);
+                        if (buf[2] == 0x01) OnPress(id);
+                        else if (buf[2] == 0x80) OnRelease(id);
+                    }
                 }
             }
             catch { }
@@ -730,8 +1219,37 @@ namespace RedgearA20ControlCenter
 
         private static void OnPress(byte buttonId)
         {
+            if (ButtonMap.IsLocked(buttonId)) return;
+
+            MacroDefinition macro;
+            if (activeMacros.TryGetValue(buttonId, out macro) && macro != null && macro.IsValid())
+            {
+                CancellationTokenSource cts = null;
+                lock (macroSync)
+                {
+                    CancellationTokenSource existing;
+                    if (runningMacros.TryGetValue(buttonId, out existing))
+                    {
+                        if (macro.RepeatMode == MacroRepeatMode.Toggle)
+                        {
+                            try { existing.Cancel(); } catch { }
+                            runningMacros.Remove(buttonId);
+                            return;
+                        }
+                        if (macro.RepeatMode == MacroRepeatMode.Once) return;
+                        try { existing.Cancel(); } catch { }
+                        runningMacros.Remove(buttonId);
+                    }
+                    cts = new CancellationTokenSource();
+                    runningMacros[buttonId] = cts;
+                }
+                MacroDefinition snapshot = macro.Clone();
+                ThreadPool.QueueUserWorkItem(delegate { RunMacro(buttonId, snapshot, cts); });
+                return;
+            }
+
             KeyShortcut ks;
-            if (ButtonMap.IsLocked(buttonId) || !active.TryGetValue(buttonId, out ks) || !KeyShortcuts.IsAllowed(ks)) return;
+            if (!active.TryGetValue(buttonId, out ks) || !KeyShortcuts.IsAllowed(ks)) return;
             // One shortcut in flight at a time; presses arriving meanwhile are dropped, not queued.
             if (Interlocked.CompareExchange(ref busy, 1, 0) != 0) return;
             ThreadPool.QueueUserWorkItem(delegate
@@ -740,6 +1258,206 @@ namespace RedgearA20ControlCenter
                 catch { }
                 finally { Interlocked.Exchange(ref busy, 0); }
             });
+        }
+
+        private static void OnRelease(byte buttonId)
+        {
+            if (ButtonMap.IsLocked(buttonId)) return;
+            MacroDefinition macro;
+            if (!activeMacros.TryGetValue(buttonId, out macro) || macro == null) return;
+            if (macro.RepeatMode != MacroRepeatMode.WhileHeld) return;
+            lock (macroSync)
+            {
+                CancellationTokenSource existing;
+                if (runningMacros.TryGetValue(buttonId, out existing))
+                {
+                    try { existing.Cancel(); } catch { }
+                }
+            }
+        }
+
+        private static void StopAllMacros()
+        {
+            List<CancellationTokenSource> list;
+            lock (macroSync)
+            {
+                list = new List<CancellationTokenSource>(runningMacros.Values);
+                runningMacros.Clear();
+            }
+            for (int i = 0; i < list.Count; i++)
+            {
+                try { list[i].Cancel(); } catch { }
+            }
+        }
+
+        private static bool SendHidPacketSafe(string path, byte[] pkt, out int win32Err, out string err)
+        {
+            win32Err = 0;
+            err = null;
+            if (string.IsNullOrEmpty(path)) { err = "Device disconnected."; return false; }
+            using (Mutex m = new Mutex(false, TaskSchedulerHelper.HARDWARE_MUTEX_NAME))
+            {
+                bool got = false;
+                try { got = m.WaitOne(250, false); }
+                catch (AbandonedMutexException) { got = true; }
+                if (!got) { err = "Device busy."; return false; }
+                try
+                {
+                    long now = hidClock.ElapsedMilliseconds;
+                    long wait = HOLD_MS - (now - lastHidMs);
+                    if (wait > 0 && wait <= HOLD_MS) Thread.Sleep((int)wait);
+                    bool ok = HidTransport.SendSinglePacket(path, pkt, out win32Err, out err);
+                    lastHidMs = hidClock.ElapsedMilliseconds;
+                    return ok;
+                }
+                finally
+                {
+                    m.ReleaseMutex();
+                }
+            }
+        }
+
+        private static byte[] BuildHidPacket(byte mods, List<byte> usages)
+        {
+            byte[] pkt = new byte[] { HidTransport.REPORT_ID, 0x15, 0, 0, 0, 0, 0, 0 };
+            int slot = 2;
+            for (int bit = 0; bit < 4; bit++)
+            {
+                if ((mods & (1 << bit)) != 0 && slot < 8) pkt[slot++] = (byte)(0xE0 + bit);
+            }
+            if (usages != null)
+            {
+                for (int i = 0; i < usages.Count && slot < 8; i++) pkt[slot++] = usages[i];
+            }
+            return pkt;
+        }
+
+        private static bool SleepCancelable(int ms, CancellationToken token)
+        {
+            if (ms <= 0) return !token.IsCancellationRequested;
+            return !token.WaitHandle.WaitOne(ms);
+        }
+
+        private static void RunMacro(byte buttonId, MacroDefinition macro, CancellationTokenSource cts)
+        {
+            CancellationToken token = cts.Token;
+            byte heldMods = 0;
+            List<byte> heldUsages = new List<byte>();
+            List<MacroMouseButton> heldMouse = new List<MacroMouseButton>();
+            bool hidUsed = false;
+
+            try
+            {
+                do
+                {
+                    for (int i = 0; i < macro.Steps.Count; i++)
+                    {
+                        if (token.IsCancellationRequested) break;
+                        MacroStep st = macro.Steps[i];
+                        if (st == null || !st.IsValid()) continue;
+                        string path = writePath;
+
+                        switch (st.Kind)
+                        {
+                            case MacroStepKind.KeyCombo:
+                                {
+                                    byte usage = KeyShortcuts.VkToUsage(st.Vk);
+                                    byte combMods = (byte)(heldMods | st.Mods);
+                                    List<byte> combUsages = new List<byte>(heldUsages);
+                                    if (usage != 0 && !combUsages.Contains(usage)) combUsages.Add(usage);
+
+                                    int w; string err;
+                                    hidUsed = true;
+                                    keysMayBeHeld = true;
+                                    bool ok = SendHidPacketSafe(path, BuildHidPacket(combMods, combUsages), out w, out err);
+                                    SleepCancelable(HOLD_MS, token);
+                                    SendHidPacketSafe(path, BuildHidPacket(heldMods, heldUsages), out w, out err);
+                                    if (heldMods == 0 && heldUsages.Count == 0) keysMayBeHeld = false;
+                                    if (!ok)
+                                    {
+                                        Report("Macro \"" + macro.Name + "\" failed: " + err, Color.FromArgb(255, 80, 80));
+                                        return;
+                                    }
+                                    break;
+                                }
+                            case MacroStepKind.KeyDown:
+                                {
+                                    heldMods |= st.Mods;
+                                    byte usage = KeyShortcuts.VkToUsage(st.Vk);
+                                    if (usage != 0 && !heldUsages.Contains(usage)) heldUsages.Add(usage);
+
+                                    int w; string err;
+                                    hidUsed = true;
+                                    keysMayBeHeld = true;
+                                    if (!SendHidPacketSafe(path, BuildHidPacket(heldMods, heldUsages), out w, out err))
+                                    {
+                                        Report("Macro \"" + macro.Name + "\" failed: " + err, Color.FromArgb(255, 80, 80));
+                                        return;
+                                    }
+                                    break;
+                                }
+                            case MacroStepKind.KeyUp:
+                                {
+                                    heldMods &= (byte)~st.Mods;
+                                    byte usage = KeyShortcuts.VkToUsage(st.Vk);
+                                    if (usage != 0) heldUsages.Remove(usage);
+
+                                    int w; string err;
+                                    hidUsed = true;
+                                    SendHidPacketSafe(path, BuildHidPacket(heldMods, heldUsages), out w, out err);
+                                    if (heldMods == 0 && heldUsages.Count == 0) keysMayBeHeld = false;
+                                    break;
+                                }
+                            case MacroStepKind.Delay:
+                                SleepCancelable(st.DelayMs, token);
+                                break;
+                            case MacroStepKind.MouseClick:
+                                NativeInput.SendMouseButton(st.MouseButton, true);
+                                if (!heldMouse.Contains(st.MouseButton)) heldMouse.Add(st.MouseButton);
+                                SleepCancelable(25, token);
+                                NativeInput.SendMouseButton(st.MouseButton, false);
+                                heldMouse.Remove(st.MouseButton);
+                                break;
+                            case MacroStepKind.MouseDown:
+                                if (!heldMouse.Contains(st.MouseButton)) heldMouse.Add(st.MouseButton);
+                                NativeInput.SendMouseButton(st.MouseButton, true);
+                                break;
+                            case MacroStepKind.MouseUp:
+                                heldMouse.Remove(st.MouseButton);
+                                NativeInput.SendMouseButton(st.MouseButton, false);
+                                break;
+                        }
+                    }
+
+                    if (macro.RepeatMode == MacroRepeatMode.Once) break;
+                    if (!SleepCancelable(20, token)) break;
+                }
+                while (!token.IsCancellationRequested);
+            }
+            catch { }
+            finally
+            {
+                if (hidUsed || heldMods != 0 || heldUsages.Count > 0)
+                {
+                    string path = writePath;
+                    if (!string.IsNullOrEmpty(path))
+                    {
+                        int w; string err;
+                        if (SendHidPacketSafe(path, KeyShortcuts.ReleasePacket(), out w, out err)) keysMayBeHeld = false;
+                    }
+                }
+                for (int i = 0; i < heldMouse.Count; i++)
+                {
+                    try { NativeInput.SendMouseButton(heldMouse[i], false); } catch { }
+                }
+                lock (macroSync)
+                {
+                    CancellationTokenSource current;
+                    if (runningMacros.TryGetValue(buttonId, out current) && current == cts)
+                        runningMacros.Remove(buttonId);
+                }
+                try { cts.Dispose(); } catch { }
+            }
         }
 
         private static void Fire(KeyShortcut ks)
@@ -762,6 +1480,7 @@ namespace RedgearA20ControlCenter
                     // Release is attempted unconditionally so a key can never stay held down.
                     if (HidTransport.SendSinglePacket(path, KeyShortcuts.ReleasePacket(), out w, out err)) keysMayBeHeld = false;
                     Thread.Sleep(HOLD_MS);
+                    lastHidMs = hidClock.ElapsedMilliseconds;
                     if (!ok) Report("Shortcut " + KeyShortcuts.Describe(ks) + " failed: " + err, Color.FromArgb(255, 80, 80));
                 }
                 finally
@@ -771,21 +1490,28 @@ namespace RedgearA20ControlCenter
             }
         }
 
-        // Graceful exit: stop listening, release keys, and hand shortcut buttons back to their
+        // Graceful exit: stop listening, release keys, and hand shortcut/macro buttons back to their
         // factory action so they do not stay dead while no listener is running.
         public static void Shutdown()
         {
             Dictionary<byte, KeyShortcut> map;
+            Dictionary<byte, MacroDefinition> macros;
             string path;
+            StopAllMacros();
             lock (sync)
             {
                 Log = null;
                 map = active;
+                macros = activeMacros;
                 path = writePath;
                 active = new Dictionary<byte, KeyShortcut>();
+                activeMacros = new Dictionary<byte, MacroDefinition>();
                 StopReader();
             }
-            if (string.IsNullOrEmpty(path) || (map.Count == 0 && !keysMayBeHeld)) return;
+            byte[] ids = new List<byte>(map.Keys).ToArray();
+            List<byte> allIds = new List<byte>(ids);
+            foreach (byte k in macros.Keys) if (!allIds.Contains(k)) allIds.Add(k);
+            if (string.IsNullOrEmpty(path) || (allIds.Count == 0 && !keysMayBeHeld)) return;
 
             using (Mutex m = new Mutex(false, TaskSchedulerHelper.HARDWARE_MUTEX_NAME))
             {
@@ -798,7 +1524,7 @@ namespace RedgearA20ControlCenter
                     string err;
                     HidTransport.SendSinglePacket(path, KeyShortcuts.ReleasePacket(), out err);
                     Thread.Sleep(HOLD_MS);
-                    foreach (byte id in map.Keys)
+                    foreach (byte id in allIds)
                     {
                         ButtonMap.ButtonInfo info = ButtonMap.Find(id);
                         if (info == null || info.Locked) continue;
@@ -833,6 +1559,7 @@ namespace RedgearA20ControlCenter
     {
         public string HexColor = "#BE59FF";
         public int Brightness = 100;
+        public bool LedOff = false;
         public int ActiveDpiStage = 1; // Default 1000 DPI (Stage 1)
         public bool EnableDpi = false;
         public PersistenceMode Mode = PersistenceMode.StealthWatcher;
@@ -842,8 +1569,9 @@ namespace RedgearA20ControlCenter
         public string Name = "Profile 1";
         public const int MAX_NAME_LENGTH = 32;
 
-        // Global UI preference stored in profile.json only: 0 = System, 1 = Dark, 2 = Light.
+        // Global UI preference stored in profile.json only: 0 = System, 1 = Dark, 2 = Light, 3 = AMOLED.
         public int ThemePref = 0;
+        public bool FullUiGradient = true;
 
         // Global list of recently applied custom colours ("#RRGGBB,..."), newest first.
         public const int MAX_RECENT_COLORS = 8;
@@ -868,6 +1596,36 @@ namespace RedgearA20ControlCenter
         // action, so an older or hand-edited profile can never put an unknown byte on the wire.
         public Dictionary<byte, ButtonAction> ButtonBindings = new Dictionary<byte, ButtonAction>();
         public Dictionary<byte, KeyShortcut> Shortcuts = new Dictionary<byte, KeyShortcut>();
+        public HashSet<byte> MacroButtons = new HashSet<byte>();
+        public Dictionary<byte, string> MacroIds = new Dictionary<byte, string>();
+
+        public bool IsMacro(byte buttonId)
+        {
+            return !ButtonMap.IsLocked(buttonId) &&
+                ButtonBindings != null && ButtonBindings.ContainsKey(buttonId) && ButtonBindings[buttonId] == ButtonAction.Shortcut &&
+                MacroButtons != null && MacroButtons.Contains(buttonId) &&
+                MacroIds != null && MacroIds.ContainsKey(buttonId) && !string.IsNullOrEmpty(MacroIds[buttonId]);
+        }
+
+        public bool TryGetMacroId(byte buttonId, out string macroId)
+        {
+            macroId = null;
+            if (!IsMacro(buttonId)) return false;
+            macroId = MacroIds[buttonId];
+            return true;
+        }
+
+        public void SetMacro(byte buttonId, string macroId)
+        {
+            if (ButtonMap.IsLocked(buttonId) || ButtonMap.Find(buttonId) == null) return;
+            if (string.IsNullOrEmpty(macroId) || !Regex.IsMatch(macroId, "^[0-9A-Fa-f]{8,32}$")) return;
+            if (ButtonBindings == null) ButtonBindings = new Dictionary<byte, ButtonAction>();
+            if (MacroButtons == null) MacroButtons = new HashSet<byte>();
+            if (MacroIds == null) MacroIds = new Dictionary<byte, string>();
+            ButtonBindings[buttonId] = ButtonAction.Shortcut;
+            MacroButtons.Add(buttonId);
+            MacroIds[buttonId] = macroId.ToLowerInvariant();
+        }
 
         public ButtonAction GetBinding(byte buttonId)
         {
@@ -876,9 +1634,12 @@ namespace RedgearA20ControlCenter
             if (ButtonBindings == null) return fallback;
             ButtonAction stored;
             if (!ButtonBindings.TryGetValue(buttonId, out stored)) return fallback;
-            // A Shortcut binding without a valid key combo would leave a dead button.
-            KeyShortcut ks;
-            if (stored == ButtonAction.Shortcut && !TryGetShortcut(buttonId, out ks)) return fallback;
+            if (stored == ButtonAction.Shortcut)
+            {
+                if (IsMacro(buttonId)) return ButtonAction.Shortcut;
+                KeyShortcut ks;
+                if (!TryGetShortcut(buttonId, out ks)) return fallback;
+            }
             return stored;
         }
 
@@ -895,7 +1656,7 @@ namespace RedgearA20ControlCenter
             Shortcuts[buttonId] = ks;
         }
 
-        // Buttons whose effective binding is Shortcut, with their key combos (engine input).
+        // Buttons whose effective binding is a single Shortcut, with their key combos (engine input).
         public Dictionary<byte, KeyShortcut> GetActiveShortcuts()
         {
             Dictionary<byte, KeyShortcut> map = new Dictionary<byte, KeyShortcut>();
@@ -903,7 +1664,26 @@ namespace RedgearA20ControlCenter
             for (int i = 0; i < all.Length; i++)
             {
                 KeyShortcut ks;
-                if (!all[i].Locked && GetBinding(all[i].Id) == ButtonAction.Shortcut && TryGetShortcut(all[i].Id, out ks)) map[all[i].Id] = ks;
+                if (!all[i].Locked && !IsMacro(all[i].Id) && GetBinding(all[i].Id) == ButtonAction.Shortcut && TryGetShortcut(all[i].Id, out ks))
+                    map[all[i].Id] = ks;
+            }
+            return map;
+        }
+
+        // Buttons whose effective binding is a Macro that exists and has valid steps.
+        public Dictionary<byte, MacroDefinition> GetActiveMacros(MacroLibrary lib)
+        {
+            Dictionary<byte, MacroDefinition> map = new Dictionary<byte, MacroDefinition>();
+            if (lib == null) return map;
+            ButtonMap.ButtonInfo[] all = ButtonMap.All;
+            for (int i = 0; i < all.Length; i++)
+            {
+                string mid;
+                if (!all[i].Locked && TryGetMacroId(all[i].Id, out mid))
+                {
+                    MacroDefinition m = lib.Find(mid);
+                    if (m != null && m.IsValid()) map[all[i].Id] = m;
+                }
             }
             return map;
         }
@@ -915,6 +1695,7 @@ namespace RedgearA20ControlCenter
             if (!ButtonMap.IsKnownAction(action)) return;
             if (ButtonBindings == null) ButtonBindings = new Dictionary<byte, ButtonAction>();
             ButtonBindings[buttonId] = action;
+            if (MacroButtons != null) MacroButtons.Remove(buttonId);
         }
 
         public bool HasCustomBindings()
@@ -931,9 +1712,9 @@ namespace RedgearA20ControlCenter
         // A freshly powered mouse starts at factory, so only non-factory bindings are transmitted
         // there, keeping the hotplug replay budget minimal. full = true also resends factory
         // bindings, for a mouse that may still carry another profile's remaps.
-        // A process that exits right after applying (headless) must skip Shortcut bindings:
+        // A process that exits right after applying (headless) must skip Shortcut/Macro bindings:
         // with nobody listening for the press report, the button would simply go dead.
-        public ButtonBinding[] GetBindingsToTransmit(bool includeShortcuts, bool full = false)
+        public ButtonBinding[] GetBindingsToTransmit(bool includeShortcuts, bool full = false, MacroLibrary macroLib = null)
         {
             List<ButtonBinding> list = new List<ButtonBinding>();
             ButtonMap.ButtonInfo[] all = ButtonMap.All;
@@ -941,6 +1722,12 @@ namespace RedgearA20ControlCenter
             {
                 if (all[i].Locked) continue;
                 ButtonAction action = GetBinding(all[i].Id);
+                if (IsMacro(all[i].Id) && macroLib != null)
+                {
+                    string mid;
+                    MacroDefinition m = TryGetMacroId(all[i].Id, out mid) ? macroLib.Find(mid) : null;
+                    if (m == null || !m.IsValid()) action = all[i].FactoryAction;
+                }
                 if (action == all[i].FactoryAction && !full) continue;
                 if (action == ButtonAction.Shortcut && !includeShortcuts) continue;
                 list.Add(new ButtonBinding(all[i].Id, action));
@@ -1009,7 +1796,10 @@ namespace RedgearA20ControlCenter
                     if (mId.Success) p.Id = mId.Groups[1].Value.ToLowerInvariant();
 
                     Match mTheme = Regex.Match(json, "\"Theme\"\\s*:\\s*(\\d+)");
-                    if (mTheme.Success) p.ThemePref = ParseClampedInt(mTheme.Groups[1].Value, 0, 2, 0);
+                    if (mTheme.Success) p.ThemePref = ParseClampedInt(mTheme.Groups[1].Value, 0, 3, 0);
+
+                    Match mGrad = Regex.Match(json, "\"FullUiGradient\"\\s*:\\s*(true|false)", RegexOptions.IgnoreCase);
+                    if (mGrad.Success) p.FullUiGradient = bool.Parse(mGrad.Groups[1].Value);
 
                     Match mRecent = Regex.Match(json, "\"RecentColors\"\\s*:\\s*\"([^\"]*)\"");
                     if (mRecent.Success) p.RecentColors = NormalizeRecentColors(mRecent.Groups[1].Value);
@@ -1027,6 +1817,9 @@ namespace RedgearA20ControlCenter
                     Match mBri = Regex.Match(json, "\"Brightness\"\\s*:\\s*(\\d+)");
                     if (mBri.Success) p.Brightness = ParseClampedInt(mBri.Groups[1].Value, 5, 100, p.Brightness);
 
+                    Match mLedOff = Regex.Match(json, "\"LedOff\"\\s*:\\s*(true|false)", RegexOptions.IgnoreCase);
+                    if (mLedOff.Success) p.LedOff = bool.Parse(mLedOff.Groups[1].Value);
+
                     Match mDpiStage = Regex.Match(json, "\"ActiveDpiStage\"\\s*:\\s*(\\d+)");
                     if (mDpiStage.Success) p.ActiveDpiStage = ParseClampedInt(mDpiStage.Groups[1].Value, 0, 5, p.ActiveDpiStage);
 
@@ -1043,12 +1836,26 @@ namespace RedgearA20ControlCenter
                         KeyShortcut ks;
                         if (mShort.Success && KeyShortcuts.TryParse(mShort.Groups[1].Value, out ks)) p.SetShortcut(buttons[i].Id, ks);
 
+                        Match mMacro = Regex.Match(json, "\"" + MacroKey(buttons[i]) + "\"\\s*:\\s*\"([0-9A-Fa-f]{8,32})\"");
+                        string macroId = mMacro.Success ? mMacro.Groups[1].Value.ToLowerInvariant() : null;
+
                         Match mBind = Regex.Match(json, "\"" + buttons[i].ProfileKey + "\"\\s*:\\s*\"([^\"]*)\"");
                         if (!mBind.Success) continue;
+                        string bindVal = mBind.Groups[1].Value.Trim();
+                        if (string.Equals(bindVal, "Macro", StringComparison.OrdinalIgnoreCase))
+                        {
+                            if (!string.IsNullOrEmpty(macroId)) p.SetMacro(buttons[i].Id, macroId);
+                            continue;
+                        }
                         ButtonAction action;
-                        if (ButtonMap.TryParseToken(mBind.Groups[1].Value, out action))
+                        if (ButtonMap.TryParseToken(bindVal, out action))
                         {
                             p.SetBinding(buttons[i].Id, action);
+                            if (!string.IsNullOrEmpty(macroId))
+                            {
+                                if (p.MacroIds == null) p.MacroIds = new Dictionary<byte, string>();
+                                p.MacroIds[buttons[i].Id] = macroId;
+                            }
                         }
                     }
 
@@ -1097,6 +1904,7 @@ namespace RedgearA20ControlCenter
             c.Name = Name;
             c.Mode = Mode;
             c.ThemePref = ThemePref;
+            c.FullUiGradient = FullUiGradient;
             c.RecentColors = RecentColors;
             c.CopySettingsFrom(this);
             return c;
@@ -1107,21 +1915,35 @@ namespace RedgearA20ControlCenter
         {
             HexColor = o.HexColor;
             Brightness = o.Brightness;
+            LedOff = o.LedOff;
             ActiveDpiStage = o.ActiveDpiStage;
             EnableDpi = o.EnableDpi;
             ButtonBindings = o.ButtonBindings != null ? new Dictionary<byte, ButtonAction>(o.ButtonBindings) : new Dictionary<byte, ButtonAction>();
             Shortcuts = o.Shortcuts != null ? new Dictionary<byte, KeyShortcut>(o.Shortcuts) : new Dictionary<byte, KeyShortcut>();
+            MacroButtons = o.MacroButtons != null ? new HashSet<byte>(o.MacroButtons) : new HashSet<byte>();
+            MacroIds = o.MacroIds != null ? new Dictionary<byte, string>(o.MacroIds) : new Dictionary<byte, string>();
         }
 
         public bool SameSettings(AppProfile o)
         {
             if (o == null) return false;
             if (!string.Equals(HexColor, o.HexColor, StringComparison.OrdinalIgnoreCase)) return false;
-            if (Brightness != o.Brightness || ActiveDpiStage != o.ActiveDpiStage || EnableDpi != o.EnableDpi) return false;
+            if (Brightness != o.Brightness || LedOff != o.LedOff || ActiveDpiStage != o.ActiveDpiStage || EnableDpi != o.EnableDpi) return false;
             ButtonMap.ButtonInfo[] all = ButtonMap.All;
             for (int i = 0; i < all.Length; i++)
             {
                 if (all[i].Locked) continue;
+                bool m1 = IsMacro(all[i].Id);
+                bool m2 = o.IsMacro(all[i].Id);
+                if (m1 != m2) return false;
+                if (m1)
+                {
+                    string id1, id2;
+                    TryGetMacroId(all[i].Id, out id1);
+                    o.TryGetMacroId(all[i].Id, out id2);
+                    if (!string.Equals(id1, id2, StringComparison.OrdinalIgnoreCase)) return false;
+                    continue;
+                }
                 ButtonAction a = GetBinding(all[i].Id);
                 if (a != o.GetBinding(all[i].Id)) return false;
                 if (a == ButtonAction.Shortcut)
@@ -1139,6 +1961,11 @@ namespace RedgearA20ControlCenter
         private static string ShortcutKey(ButtonMap.ButtonInfo info)
         {
             return "Short" + info.ProfileKey.Substring(4);
+        }
+
+        private static string MacroKey(ButtonMap.ButtonInfo info)
+        {
+            return "Macro" + info.ProfileKey.Substring(4);
         }
 
         // Tolerates corrupted/oversized numeric fields without aborting the whole profile load.
@@ -1176,7 +2003,16 @@ namespace RedgearA20ControlCenter
                 for (int i = 0; i < buttons.Length; i++)
                 {
                     if (buttons[i].Locked) continue;
-                    sbBinds.AppendFormat(",\n  \"{0}\": \"{1}\"", buttons[i].ProfileKey, ButtonMap.ToToken(GetBinding(buttons[i].Id)));
+                    string mid;
+                    if (TryGetMacroId(buttons[i].Id, out mid))
+                    {
+                        sbBinds.AppendFormat(",\n  \"{0}\": \"Macro\"", buttons[i].ProfileKey);
+                        sbBinds.AppendFormat(",\n  \"{0}\": \"{1}\"", MacroKey(buttons[i]), mid);
+                    }
+                    else
+                    {
+                        sbBinds.AppendFormat(",\n  \"{0}\": \"{1}\"", buttons[i].ProfileKey, ButtonMap.ToToken(GetBinding(buttons[i].Id)));
+                    }
                     KeyShortcut ks;
                     if (TryGetShortcut(buttons[i].Id, out ks)) sbBinds.AppendFormat(",\n  \"{0}\": \"{1}\"", ShortcutKey(buttons[i]), KeyShortcuts.ToToken(ks));
                 }
@@ -1188,8 +2024,8 @@ namespace RedgearA20ControlCenter
                 string recent = NormalizeRecentColors(RecentColors);
                 string recentPart = recent.Length > 0 ? string.Format(",\n  \"RecentColors\": \"{0}\"", recent) : "";
 
-                string json = string.Format("{{\n  \"ProfileName\": \"{6}\",\n{7}  \"HexColor\": \"{0}\",\n  \"Brightness\": {1},\n  \"ActiveDpiStage\": {2},\n  \"EnableDpi\": {3},\n  \"PersistenceMode\": {4},\n  \"Theme\": {8}{9}{5}\n}}\n",
-                    HexColor, bri, dpi, EnableDpi.ToString().ToLower(), (int)Mode, sbBinds.ToString(), name, idPart, Math.Max(0, Math.Min(2, ThemePref)), recentPart);
+                string json = string.Format("{{\n  \"ProfileName\": \"{6}\",\n{7}  \"HexColor\": \"{0}\",\n  \"Brightness\": {1},\n  \"LedOff\": {10},\n  \"ActiveDpiStage\": {2},\n  \"EnableDpi\": {3},\n  \"PersistenceMode\": {4},\n  \"Theme\": {8},\n  \"FullUiGradient\": {11}{9}{5}\n}}\n",
+                    HexColor, bri, dpi, EnableDpi.ToString().ToLower(), (int)Mode, sbBinds.ToString(), name, idPart, Math.Max(0, Math.Min(3, ThemePref)), recentPart, LedOff.ToString().ToLower(), FullUiGradient.ToString().ToLower());
 
                 tmpFile = file + ".tmp";
                 File.WriteAllText(tmpFile, json, Encoding.UTF8);
@@ -1516,6 +2352,11 @@ namespace RedgearA20ControlCenter
             get { return Normalize(typeof(UpdateManager).Assembly.GetName().Version); }
         }
 
+        public static string CurrentDisplay
+        {
+            get { return Display(CurrentVersion); }
+        }
+
         public static string Display(Version v)
         {
             return string.Format(CultureInfo.InvariantCulture, "v{0}.{1}.{2}", v.Major, v.Minor, v.Build);
@@ -1756,6 +2597,8 @@ namespace RedgearA20ControlCenter
     public static class Theme
     {
         public static bool IsDark = true;
+        public static bool IsAmoled = false;
+        public static int ResolvedMode = 1; // 0 = Light, 1 = Dark, 2 = AMOLED
 
         // ─── Colors: Base Neutrals ───
         public static Color Canvas, Surface, SurfaceElevated, SurfaceHover, Border, BorderSubtle;
@@ -1766,19 +2609,50 @@ namespace RedgearA20ControlCenter
         public static readonly Color AccentText = Color.White;
         // ─── Colors: Functional Semantic States ───
         public static Color Warning, WarningSurface, WarningBorder, Danger, DangerSurface, DangerBorder;
-        // The diagnostic terminal stays dark in both themes.
-        public static readonly Color TerminalBg = Color.FromArgb(14, 15, 18);
+        // The diagnostic terminal stays dark in all themes.
+        public static Color TerminalBg = Color.FromArgb(14, 15, 18);
         public static readonly Color TerminalText = Color.FromArgb(16, 185, 129);
 
         static Theme()
         {
-            Apply(true);
+            ApplyMode(1);
         }
 
         public static void Apply(bool dark)
         {
-            IsDark = dark;
-            if (dark)
+            ApplyMode(dark ? 1 : 0);
+        }
+
+        // resolvedMode: 0 = Light, 1 = Dark, 2 = AMOLED Dark.
+        public static void ApplyMode(int resolvedMode)
+        {
+            ResolvedMode = Math.Max(0, Math.Min(2, resolvedMode));
+            IsDark = ResolvedMode != 0;
+            IsAmoled = ResolvedMode == 2;
+            if (IsAmoled)
+            {
+                Canvas = Color.Black;
+                Surface = Color.Black;
+                SurfaceElevated = Color.FromArgb(14, 15, 19);
+                SurfaceHover = Color.FromArgb(26, 29, 36);
+                Border = Color.FromArgb(32, 35, 44);
+                BorderSubtle = Color.FromArgb(20, 22, 28);
+                TextPrimary = Color.FromArgb(245, 247, 250);
+                TextSecondary = Color.FromArgb(148, 154, 172);
+                TextMuted = Color.FromArgb(105, 111, 130);
+                TextDisabled = Color.FromArgb(72, 78, 92);
+                Accent = Color.FromArgb(16, 185, 129);
+                AccentHover = Color.FromArgb(5, 150, 105);
+                AccentDim = Color.FromArgb(10, 42, 34);
+                Warning = Color.FromArgb(245, 158, 11);
+                WarningSurface = Color.FromArgb(28, 20, 10);
+                WarningBorder = Color.FromArgb(76, 50, 14);
+                Danger = Color.FromArgb(239, 68, 68);
+                DangerSurface = Color.FromArgb(28, 12, 14);
+                DangerBorder = Color.FromArgb(68, 24, 28);
+                TerminalBg = Color.Black;
+            }
+            else if (IsDark)
             {
                 Canvas = Color.FromArgb(18, 19, 22);
                 Surface = Color.FromArgb(26, 28, 34);
@@ -1799,6 +2673,7 @@ namespace RedgearA20ControlCenter
                 Danger = Color.FromArgb(239, 68, 68);
                 DangerSurface = Color.FromArgb(40, 20, 22);
                 DangerBorder = Color.FromArgb(77, 29, 34);
+                TerminalBg = Color.FromArgb(14, 15, 18);
             }
             else
             {
@@ -1821,24 +2696,31 @@ namespace RedgearA20ControlCenter
                 Danger = Color.FromArgb(205, 38, 38);
                 DangerSurface = Color.FromArgb(253, 236, 236);
                 DangerBorder = Color.FromArgb(245, 185, 185);
+                TerminalBg = Color.FromArgb(14, 15, 18);
             }
         }
 
-        // pref: 0 = follow Windows app theme, 1 = dark, 2 = light.
-        public static bool ResolveDark(int pref)
+        // pref: 0 = System, 1 = Dark, 2 = Light, 3 = AMOLED. Returns 0 Light, 1 Dark, 2 AMOLED.
+        public static int ResolveMode(int pref)
         {
-            if (pref == 1) return true;
-            if (pref == 2) return false;
+            if (pref == 1) return 1;
+            if (pref == 2) return 0;
+            if (pref == 3) return 2;
             try
             {
                 using (RegistryKey key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"))
                 {
                     object v = key != null ? key.GetValue("AppsUseLightTheme") : null;
-                    if (v is int) return (int)v == 0;
+                    if (v is int) return (int)v == 0 ? 1 : 0;
                 }
             }
             catch { }
-            return false;
+            return 0;
+        }
+
+        public static bool ResolveDark(int pref)
+        {
+            return ResolveMode(pref) != 0;
         }
 
         public static Color Blend(Color a, Color b, float t)
@@ -2018,10 +2900,10 @@ namespace RedgearA20ControlCenter
 
     public static class Glyphs
     {
-        public const string Lighting = "\uE706", Dpi = "\uEC4A", Buttons = "\uE962", Settings = "\uE713", Add = "\uE710",
+        public const string Lighting = "\uE706", Dpi = "\uEC4A", Buttons = "\uE962", Macros = "\uE943", Settings = "\uE713", Add = "\uE710",
             More = "\uE712", Refresh = "\uE72C", Lock = "\uE72E", Check = "\uE73E", Download = "\uE896", Warning = "\uE7BA",
-            Play = "\uE768", Save = "\uE74E", Color = "\uE790", Copy = "\uE8C8", Delete = "\uE74D", Rename = "\uE8AC",
-            Power = "\uE7E8", Undo = "\uE7A7", ChevronDown = "\uE70D", Info = "\uE946";
+            Play = "\uE768", Stop = "\uE71A", Save = "\uE74E", Color = "\uE790", Copy = "\uE8C8", Delete = "\uE74D", Rename = "\uE8AC",
+            Edit = "\uE70F", Up = "\uE74A", Down = "\uE74B", Clock = "\uE823", Power = "\uE7E8", Undo = "\uE7A7", ChevronDown = "\uE70D", Info = "\uE946";
     }
 
     public interface IBackgroundPainter
@@ -2132,37 +3014,40 @@ namespace RedgearA20ControlCenter
             switch (Kind)
             {
                 case UiButtonKind.Primary:
-                    fill = !Enabled ? Theme.SurfaceElevated : (down ? Theme.AccentHover : (hover ? Theme.Blend(Theme.Accent, Theme.AccentHover, 0.5f) : Theme.Accent));
+                    fill = !Enabled ? Color.FromArgb(165, Theme.SurfaceElevated) : Color.FromArgb(230, down ? Theme.AccentHover : (hover ? Theme.Blend(Theme.Accent, Theme.AccentHover, 0.5f) : Theme.Accent));
                     fore = Enabled ? Theme.AccentText : Theme.TextDisabled;
                     break;
                 case UiButtonKind.Secondary:
-                    fill = down ? Theme.Border : (hover && Enabled ? Theme.SurfaceHover : Theme.SurfaceElevated);
+                    fill = Color.FromArgb(165, down ? Theme.Border : (hover && Enabled ? Theme.SurfaceHover : Theme.SurfaceElevated));
                     border = Theme.Border;
                     fore = Enabled ? Theme.TextPrimary : Theme.TextDisabled;
                     break;
                 case UiButtonKind.Ghost:
-                    if (Enabled && (hover || Active)) fill = down ? Theme.SurfaceHover : Theme.SurfaceElevated;
+                    if (Enabled && (hover || Active)) fill = Color.FromArgb(165, down ? Theme.SurfaceHover : Theme.SurfaceElevated);
                     fore = !Enabled ? Theme.TextDisabled : (hover || Active ? Theme.TextPrimary : Theme.TextSecondary);
                     break;
                 case UiButtonKind.Danger:
-                    fill = hover && Enabled ? Theme.Blend(Theme.DangerSurface, Theme.DangerBorder, 0.4f) : Theme.DangerSurface;
+                    fill = Color.FromArgb(175, hover && Enabled ? Theme.Blend(Theme.DangerSurface, Theme.DangerBorder, 0.4f) : Theme.DangerSurface);
                     border = Theme.DangerBorder;
                     fore = Enabled ? Theme.Danger : Theme.TextDisabled;
                     break;
                 case UiButtonKind.Warning:
-                    fill = hover && Enabled ? Theme.Blend(Theme.WarningSurface, Theme.WarningBorder, 0.35f) : Theme.WarningSurface;
+                    fill = Color.FromArgb(175, hover && Enabled ? Theme.Blend(Theme.WarningSurface, Theme.WarningBorder, 0.35f) : Theme.WarningSurface);
                     border = Theme.WarningBorder;
                     fore = Enabled ? Theme.Warning : Theme.TextDisabled;
                     break;
                 case UiButtonKind.HeroIcon:
-                    int a = Active ? 46 : (down ? 56 : (hover ? 34 : 0));
-                    if (a > 0) fill = Color.FromArgb(a, 255, 255, 255);
-                    fore = Color.FromArgb(Enabled ? (hover || Active ? 255 : 210) : 90, 255, 255, 255);
-                    break;
+                    {
+                        Color tint = Theme.IsDark ? Color.White : Theme.TextPrimary;
+                        int a = Active ? (Theme.IsDark ? 46 : 36) : (down ? (Theme.IsDark ? 56 : 44) : (hover ? (Theme.IsDark ? 34 : 24) : 0));
+                        if (a > 0) fill = Color.FromArgb(a, tint);
+                        fore = Color.FromArgb(Enabled ? (hover || Active ? 255 : 210) : 90, tint);
+                        break;
+                    }
                 default: // HeroChip
-                    fill = Color.FromArgb(down ? 70 : (hover ? 54 : 36), 255, 255, 255);
-                    border = Color.FromArgb(60, 255, 255, 255);
-                    fore = Color.White;
+                    fill = Theme.IsDark ? Color.FromArgb(down ? 70 : (hover ? 54 : 36), 255, 255, 255) : (down ? Theme.Border : (hover ? Theme.SurfaceHover : Theme.SurfaceElevated));
+                    border = Theme.IsDark ? Color.FromArgb(60, 255, 255, 255) : Theme.Border;
+                    fore = Theme.IsDark ? Color.White : Theme.TextPrimary;
                     break;
             }
 
@@ -2287,6 +3172,7 @@ namespace RedgearA20ControlCenter
 
         protected override void OnKeyDown(KeyEventArgs e)
         {
+            if (!Enabled) { base.OnKeyDown(e); return; }
             int step = 0;
             switch (e.KeyCode)
             {
@@ -2306,18 +3192,19 @@ namespace RedgearA20ControlCenter
         protected override void OnMouseDown(MouseEventArgs e)
         {
             base.OnMouseDown(e);
-            if (e.Button != MouseButtons.Left) return;
+            if (!Enabled || e.Button != MouseButtons.Left) return;
             Focus();
             dragging = true;
             Capture = true;
             SetFromX(e.X);
         }
-        protected override void OnMouseMove(MouseEventArgs e) { base.OnMouseMove(e); if (dragging) SetFromX(e.X); }
+        protected override void OnMouseMove(MouseEventArgs e) { base.OnMouseMove(e); if (dragging && Enabled) SetFromX(e.X); }
         protected override void OnMouseUp(MouseEventArgs e) { base.OnMouseUp(e); if (dragging) { dragging = false; Capture = false; Commit(); } }
         protected override void OnMouseEnter(EventArgs e) { hover = true; Invalidate(); base.OnMouseEnter(e); }
         protected override void OnMouseLeave(EventArgs e) { hover = false; Invalidate(); base.OnMouseLeave(e); }
         protected override void OnGotFocus(EventArgs e) { Invalidate(); base.OnGotFocus(e); }
         protected override void OnLostFocus(EventArgs e) { Invalidate(); base.OnLostFocus(e); }
+        protected override void OnEnabledChanged(EventArgs e) { Cursor = Enabled ? Cursors.Hand : Cursors.Default; Invalidate(); base.OnEnabledChanged(e); }
 
         protected override void OnPaint(PaintEventArgs e)
         {
@@ -2392,7 +3279,7 @@ namespace RedgearA20ControlCenter
             g.SmoothingMode = SmoothingMode.AntiAlias;
             RectangleF outer = new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f);
             float r = Ui.Sf(8);
-            Ui.FillRound(g, Theme.SurfaceElevated, outer, r);
+            Ui.FillRound(g, Color.FromArgb(175, Theme.SurfaceElevated), outer, r);
             if (Items.Length == 0) return;
             float segW = (Width - Ui.Sf(8)) / (float)Items.Length;
             for (int i = 0; i < Items.Length; i++)
@@ -2466,7 +3353,9 @@ namespace RedgearA20ControlCenter
         protected override void OnPaint(PaintEventArgs e)
         {
             Graphics g = e.Graphics;
-            g.Clear(Theme.Surface);
+            Ui.PaintParentBackground(this, g);
+            using (SolidBrush tint = new SolidBrush(Color.FromArgb(145, Theme.Surface)))
+                g.FillRectangle(tint, 0, 0, Width, Height);
             using (Pen p = new Pen(Theme.Border)) g.DrawLine(p, 0, 0, Width, 0);
             g.SmoothingMode = SmoothingMode.AntiAlias;
             float w = Width / (float)labels.Length;
@@ -2501,7 +3390,7 @@ namespace RedgearA20ControlCenter
         protected override void OnPaint(PaintEventArgs e)
         {
             Graphics g = e.Graphics;
-            g.Clear(Parent != null ? Parent.BackColor : Theme.Canvas);
+            Ui.PaintParentBackground(this, g);
             g.SmoothingMode = SmoothingMode.AntiAlias;
             RectangleF r = new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f);
             Ui.FillRound(g, Fill.IsEmpty ? BackColor : Fill, r, Ui.Sf(Radius));
@@ -2548,6 +3437,7 @@ namespace RedgearA20ControlCenter
 
         private void Choose(int i)
         {
+            if (!Enabled) return;
             if (i < Colors.Length)
             {
                 selectedColor = Colors[i];
@@ -2566,6 +3456,7 @@ namespace RedgearA20ControlCenter
         }
         protected override void OnKeyDown(KeyEventArgs e)
         {
+            if (!Enabled) { base.OnKeyDown(e); return; }
             if (e.KeyCode == Keys.Left) { focusIndex = Math.Max(0, focusIndex - 1); Invalidate(); }
             else if (e.KeyCode == Keys.Right) { focusIndex = Math.Min(Count - 1, focusIndex + 1); Invalidate(); }
             else if (e.KeyCode == Keys.Enter || e.KeyCode == Keys.Space) { Choose(focusIndex); e.Handled = true; }
@@ -2579,8 +3470,10 @@ namespace RedgearA20ControlCenter
             base.OnGotFocus(e);
         }
         protected override void OnLostFocus(EventArgs e) { Invalidate(); base.OnLostFocus(e); }
+        protected override void OnEnabledChanged(EventArgs e) { Cursor = Enabled ? Cursors.Hand : Cursors.Default; Invalidate(); base.OnEnabledChanged(e); }
         protected override void OnMouseMove(MouseEventArgs e)
         {
+            if (!Enabled) return;
             int h = IndexAt(e.X);
             if (h != hoverIndex) { hoverIndex = h; Invalidate(); }
             if (h != tipIndex)
@@ -2591,7 +3484,7 @@ namespace RedgearA20ControlCenter
             base.OnMouseMove(e);
         }
         protected override void OnMouseLeave(EventArgs e) { hoverIndex = -1; tipIndex = -2; Invalidate(); base.OnMouseLeave(e); }
-        protected override void OnMouseDown(MouseEventArgs e) { base.OnMouseDown(e); if (e.Button == MouseButtons.Left) { focusIndex = IndexAt(e.X); Choose(focusIndex); } }
+        protected override void OnMouseDown(MouseEventArgs e) { base.OnMouseDown(e); if (Enabled && e.Button == MouseButtons.Left) { focusIndex = IndexAt(e.X); Choose(focusIndex); } }
 
         protected override void OnPaint(PaintEventArgs e)
         {
@@ -2603,31 +3496,33 @@ namespace RedgearA20ControlCenter
             for (int i = 0; i < Count; i++)
             {
                 float cx = i * Cell + Cell / 2f, cy = Height / 2f;
-                float dd = d - (i == hoverIndex ? 0 : Ui.Sf(2));
+                float dd = d - (Enabled && i == hoverIndex ? 0 : Ui.Sf(2));
                 RectangleF r = new RectangleF(cx - dd / 2, cy - dd / 2, dd, dd);
                 bool isSel = i < Colors.Length ? i == sel : (sel < 0 && !selectedColor.IsEmpty);
+                Color sw = i < Colors.Length ? Colors[i] : selectedColor;
+                if (!Enabled && !sw.IsEmpty) sw = Theme.Blend(sw, Theme.Canvas, 0.65f);
                 if (i < Colors.Length)
                 {
-                    using (SolidBrush b = new SolidBrush(Colors[i])) g.FillEllipse(b, r);
+                    using (SolidBrush b = new SolidBrush(sw)) g.FillEllipse(b, r);
                 }
                 else if (isSel)
                 {
-                    using (SolidBrush b = new SolidBrush(selectedColor)) g.FillEllipse(b, r);
-                    Ui.Glyph(g, Glyphs.Color, Ui.IconSmall, Rectangle.Round(r), selectedColor.GetBrightness() > 0.6f ? Color.Black : Color.White);
+                    using (SolidBrush b = new SolidBrush(sw)) g.FillEllipse(b, r);
+                    Ui.Glyph(g, Glyphs.Color, Ui.IconSmall, Rectangle.Round(r), sw.GetBrightness() > 0.6f ? Color.Black : Color.White);
                 }
                 else
                 {
-                    using (Pen p = new Pen(Theme.TextMuted, Ui.Sf(1.5f)) { DashStyle = DashStyle.Dash }) g.DrawEllipse(p, r);
-                    Ui.Glyph(g, Glyphs.Add, Ui.IconSmall, Rectangle.Round(r), Theme.TextSecondary);
+                    using (Pen p = new Pen(Enabled ? Theme.TextMuted : Theme.TextDisabled, Ui.Sf(1.5f)) { DashStyle = DashStyle.Dash }) g.DrawEllipse(p, r);
+                    Ui.Glyph(g, Glyphs.Add, Ui.IconSmall, Rectangle.Round(r), Enabled ? Theme.TextSecondary : Theme.TextDisabled);
                 }
-                if (i < Colors.Length && Colors[i].GetBrightness() > 0.85f)
+                if (Enabled && i < Colors.Length && Colors[i].GetBrightness() > 0.85f)
                     using (Pen p = new Pen(Theme.Border)) g.DrawEllipse(p, r);
                 if (isSel)
                 {
                     float o = Ui.Sf(4);
-                    using (Pen p = new Pen(Theme.TextPrimary, Ui.Sf(2))) g.DrawEllipse(p, r.X - o, r.Y - o, r.Width + 2 * o, r.Height + 2 * o);
+                    using (Pen p = new Pen(Enabled ? Theme.TextPrimary : Theme.TextDisabled, Ui.Sf(2))) g.DrawEllipse(p, r.X - o, r.Y - o, r.Width + 2 * o, r.Height + 2 * o);
                 }
-                else if (Focused && ShowFocusCues && i == focusIndex)
+                else if (Enabled && Focused && ShowFocusCues && i == focusIndex)
                 {
                     float o = Ui.Sf(4);
                     using (Pen p = new Pen(Theme.Accent, Ui.Sf(1.5f))) g.DrawEllipse(p, r.X - o, r.Y - o, r.Width + 2 * o, r.Height + 2 * o);
@@ -2683,7 +3578,7 @@ namespace RedgearA20ControlCenter
             Ui.PaintParentBackground(this, g);
             g.SmoothingMode = SmoothingMode.AntiAlias;
             RectangleF r = new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f);
-            Ui.FillRound(g, Checked ? Theme.AccentDim : (hover ? Theme.SurfaceElevated : Theme.Surface), r, Ui.Sf(8));
+            Ui.FillRound(g, Color.FromArgb(195, Checked ? Theme.AccentDim : (hover ? Theme.SurfaceElevated : Theme.Surface)), r, Ui.Sf(8));
             Ui.DrawRound(g, Checked ? Theme.Accent : (Focused && ShowFocusCues ? Theme.Accent : Theme.Border), r, Ui.Sf(8), Checked ? 1.5f : 1f);
             float d = Ui.Sf(18), cx = Ui.Sf(16), cy = Ui.Sf(16);
             using (Pen p = new Pen(Checked ? Theme.Accent : Theme.TextMuted, Ui.Sf(1.5f))) g.DrawEllipse(p, cx, cy, d, d);
@@ -2746,6 +3641,7 @@ namespace RedgearA20ControlCenter
     public class BindingListView : Control
     {
         private AppProfile profile;
+        private MacroLibrary macros;
         private int hoverIndex = -1, focusIndex = -1;
         public int RowHeight { get { return Ui.S(38); } }
 
@@ -2760,6 +3656,7 @@ namespace RedgearA20ControlCenter
         }
 
         public AppProfile Profile { get { return profile; } set { profile = value; Invalidate(); } }
+        public MacroLibrary Macros { get { return macros; } set { macros = value; Invalidate(); } }
 
         private int IndexAt(Point p)
         {
@@ -2831,7 +3728,7 @@ namespace RedgearA20ControlCenter
             Graphics g = e.Graphics;
             Ui.PaintParentBackground(this, g);
             g.SmoothingMode = SmoothingMode.AntiAlias;
-            Ui.FillRound(g, Theme.Surface, new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f), Ui.Sf(8));
+            Ui.FillRound(g, Color.FromArgb(200, Theme.Surface), new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f), Ui.Sf(8));
             Ui.DrawRound(g, Theme.Border, new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f), Ui.Sf(8), 1f);
             ButtonMap.ButtonInfo[] all = ButtonMap.All;
             int rh = RowHeight;
@@ -2853,11 +3750,21 @@ namespace RedgearA20ControlCenter
                     if (info.Locked) action = ButtonMap.Describe(info.FactoryAction);
                     else
                     {
-                        ButtonAction a = profile != null ? profile.GetBinding(info.Id) : info.FactoryAction;
-                        KeyShortcut ks;
-                        if (a == ButtonAction.Shortcut && profile.TryGetShortcut(info.Id, out ks)) action = KeyShortcuts.Describe(ks);
-                        else action = ButtonMap.Describe(a);
-                        custom = a != info.FactoryAction;
+                        string mid;
+                        if (profile != null && profile.TryGetMacroId(info.Id, out mid))
+                        {
+                            MacroDefinition m = macros != null ? macros.Find(mid) : null;
+                            action = m != null ? ("Macro: " + m.Name) : "Macro (missing)";
+                            custom = true;
+                        }
+                        else
+                        {
+                            ButtonAction a = profile != null ? profile.GetBinding(info.Id) : info.FactoryAction;
+                            KeyShortcut ks;
+                            if (a == ButtonAction.Shortcut && profile.TryGetShortcut(info.Id, out ks)) action = KeyShortcuts.Describe(ks);
+                            else action = ButtonMap.Describe(a);
+                            custom = a != info.FactoryAction;
+                        }
                     }
                     Rectangle row = new Rectangle(Ui.S(16), y, Width - Ui.S(32), rh);
                     Ui.Text(g, info.DisplayName, info.Locked ? Ui.Body : Ui.BodyBold, row, info.Locked ? Theme.TextSecondary : Theme.TextPrimary,
@@ -2882,6 +3789,238 @@ namespace RedgearA20ControlCenter
                         TextFormatFlags.VerticalCenter | TextFormatFlags.Right | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis);
                 }
             }
+        }
+    }
+
+    // ─── Saved macros list ───
+    public class MacroListView : Control
+    {
+        public List<MacroDefinition> Items = new List<MacroDefinition>();
+        public AppProfile Profile;
+        private int selectedIndex = -1, hoverIndex = -1, scrollY = 0;
+        private bool hoverMore;
+
+        public event EventHandler SelectedIndexChanged;
+        public event Action<string> EditRequested;
+        public event Action<string> DeleteRequested;
+        public event Action<string, Point> MenuRequested;
+
+        public MacroListView()
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw | ControlStyles.Selectable, true);
+            TabStop = true;
+            AccessibleRole = AccessibleRole.List;
+            AccessibleName = "Saved macros";
+        }
+
+        public int SelectedIndex
+        {
+            get { return selectedIndex; }
+            set
+            {
+                int v = Items.Count == 0 ? -1 : Math.Max(-1, Math.Min(Items.Count - 1, value));
+                if (v == selectedIndex) return;
+                selectedIndex = v;
+                Invalidate();
+                if (SelectedIndexChanged != null) SelectedIndexChanged(this, EventArgs.Empty);
+            }
+        }
+
+        public MacroDefinition SelectedItem
+        {
+            get { return selectedIndex >= 0 && selectedIndex < Items.Count ? Items[selectedIndex] : null; }
+        }
+
+        private int RowH { get { return Ui.S(54); } }
+        private int Gap { get { return Ui.S(6); } }
+        private int ContentHeight { get { return Items.Count == 0 ? 0 : Items.Count * (RowH + Gap) - Gap + Ui.S(12); } }
+
+        private Rectangle RowRect(int i) { return new Rectangle(Ui.S(8), Ui.S(6) + i * (RowH + Gap) - scrollY, Width - Ui.S(16), RowH); }
+        private Rectangle MoreRect(Rectangle row) { return new Rectangle(row.Right - Ui.S(36), row.Y + (row.Height - Ui.S(28)) / 2, Ui.S(28), Ui.S(28)); }
+
+        private int IndexAt(Point p)
+        {
+            for (int i = 0; i < Items.Count; i++) if (RowRect(i).Contains(p)) return i;
+            return -1;
+        }
+
+        public void RefreshItems(string selectId = null)
+        {
+            if (!string.IsNullOrEmpty(selectId))
+            {
+                int found = -1;
+                for (int i = 0; i < Items.Count; i++) if (string.Equals(Items[i].Id, selectId, StringComparison.OrdinalIgnoreCase)) { found = i; break; }
+                selectedIndex = found;
+            }
+            if (selectedIndex >= Items.Count) selectedIndex = Items.Count - 1;
+            if (selectedIndex < 0 && Items.Count > 0) selectedIndex = 0;
+            ClampScroll();
+            Invalidate();
+            if (SelectedIndexChanged != null) SelectedIndexChanged(this, EventArgs.Empty);
+        }
+
+        public void EnsureVisible(int i)
+        {
+            if (i < 0 || i >= Items.Count) return;
+            Rectangle r = RowRect(i);
+            if (r.Top < Ui.S(6)) scrollY += r.Top - Ui.S(6);
+            else if (r.Bottom > Height - Ui.S(6)) scrollY += r.Bottom - Height + Ui.S(6);
+            ClampScroll();
+            Invalidate();
+        }
+
+        private void ClampScroll() { scrollY = Math.Max(0, Math.Min(scrollY, Math.Max(0, ContentHeight - Height))); }
+
+        protected override void OnMouseWheel(MouseEventArgs e)
+        {
+            scrollY -= e.Delta / 120 * (RowH + Gap);
+            ClampScroll();
+            Invalidate();
+            base.OnMouseWheel(e);
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            int h = IndexAt(e.Location);
+            bool m = h >= 0 && MoreRect(RowRect(h)).Contains(e.Location);
+            if (h != hoverIndex || m != hoverMore) { hoverIndex = h; hoverMore = m; Invalidate(); }
+            Cursor = h >= 0 ? Cursors.Hand : Cursors.Default;
+            base.OnMouseMove(e);
+        }
+
+        protected override void OnMouseLeave(EventArgs e) { hoverIndex = -1; hoverMore = false; Invalidate(); base.OnMouseLeave(e); }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            base.OnMouseDown(e);
+            Focus();
+            int i = IndexAt(e.Location);
+            if (i < 0) return;
+            SelectedIndex = i;
+            Rectangle row = RowRect(i);
+            if (e.Button == MouseButtons.Right || MoreRect(row).Contains(e.Location))
+            {
+                Rectangle mr = MoreRect(row);
+                if (MenuRequested != null) MenuRequested(Items[i].Id, PointToScreen(e.Button == MouseButtons.Right ? e.Location : new Point(mr.Left, mr.Bottom)));
+            }
+        }
+
+        protected override void OnDoubleClick(EventArgs e)
+        {
+            base.OnDoubleClick(e);
+            Point p = PointToClient(Cursor.Position);
+            int i = IndexAt(p);
+            if (i >= 0 && !MoreRect(RowRect(i)).Contains(p) && EditRequested != null) EditRequested(Items[i].Id);
+        }
+
+        protected override bool IsInputKey(Keys keyData)
+        {
+            Keys k = keyData & Keys.KeyCode;
+            return k == Keys.Up || k == Keys.Down || base.IsInputKey(keyData);
+        }
+
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            if (Items.Count == 0) { base.OnKeyDown(e); return; }
+            switch (e.KeyCode)
+            {
+                case Keys.Up:
+                    SelectedIndex = Math.Max(0, selectedIndex - 1);
+                    EnsureVisible(selectedIndex);
+                    e.Handled = true;
+                    break;
+                case Keys.Down:
+                    SelectedIndex = Math.Min(Items.Count - 1, selectedIndex + 1);
+                    EnsureVisible(selectedIndex);
+                    e.Handled = true;
+                    break;
+                case Keys.Enter:
+                    if (selectedIndex >= 0 && EditRequested != null) EditRequested(Items[selectedIndex].Id);
+                    e.Handled = true;
+                    break;
+                case Keys.Delete:
+                    if (selectedIndex >= 0 && DeleteRequested != null) DeleteRequested(Items[selectedIndex].Id);
+                    e.Handled = true;
+                    break;
+            }
+            base.OnKeyDown(e);
+        }
+
+        protected override void OnGotFocus(EventArgs e) { Invalidate(); base.OnGotFocus(e); }
+        protected override void OnLostFocus(EventArgs e) { Invalidate(); base.OnLostFocus(e); }
+        protected override void OnResize(EventArgs e) { ClampScroll(); base.OnResize(e); }
+
+        private string AssignedButtonsText(string macroId)
+        {
+            if (Profile == null || string.IsNullOrEmpty(macroId)) return "";
+            List<string> names = new List<string>();
+            ButtonMap.ButtonInfo[] all = ButtonMap.All;
+            for (int i = 0; i < all.Length; i++)
+            {
+                string mid;
+                if (!all[i].Locked && Profile.TryGetMacroId(all[i].Id, out mid) && string.Equals(mid, macroId, StringComparison.OrdinalIgnoreCase))
+                    names.Add(all[i].DisplayName);
+            }
+            return names.Count > 0 ? "Assigned: " + string.Join(", ", names.ToArray()) : "";
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            Ui.PaintParentBackground(this, g);
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            RectangleF outer = new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f);
+            Ui.FillRound(g, Color.FromArgb(200, Theme.Surface), outer, Ui.Sf(8));
+            Ui.DrawRound(g, Theme.Border, outer, Ui.Sf(8), 1f);
+
+            if (Items.Count == 0)
+            {
+                Ui.Text(g, "No macros yet — click + New Macro to create one.", Ui.Body, ClientRectangle, Theme.TextMuted,
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.WordBreak);
+                return;
+            }
+
+            Region prevClip = g.Clip;
+            g.SetClip(new Rectangle(Ui.S(2), Ui.S(2), Width - Ui.S(4), Height - Ui.S(4)));
+            for (int i = 0; i < Items.Count; i++)
+            {
+                Rectangle row = RowRect(i);
+                if (row.Bottom < 0 || row.Top > Height) continue;
+                MacroDefinition m = Items[i];
+                bool sel = i == selectedIndex;
+                bool hov = i == hoverIndex;
+                Color fill = sel ? Theme.SurfaceElevated : (hov ? Theme.SurfaceHover : Theme.Surface);
+                RectangleF rf = new RectangleF(row.X + 0.5f, row.Y + 0.5f, row.Width - 1f, row.Height - 1f);
+                Ui.FillRound(g, fill, rf, Ui.Sf(6));
+                if (sel) Ui.DrawRound(g, Theme.Accent, rf, Ui.Sf(6), 1.5f);
+                else if (Focused && ShowFocusCues && sel) Ui.DrawRound(g, Theme.Accent, rf, Ui.Sf(6), 1f);
+
+                Ui.Glyph(g, Glyphs.Macros, Ui.Icon, new Rectangle(row.X + Ui.S(12), row.Y, Ui.S(22), row.Height), sel ? Theme.Accent : Theme.TextSecondary);
+                int tx = row.X + Ui.S(42);
+                int tw = row.Width - Ui.S(42) - Ui.S(42);
+                Ui.Text(g, m.Name, Ui.BodyBold, new Rectangle(tx, row.Y + Ui.S(8), tw, Ui.S(20)), Theme.TextPrimary,
+                    TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.VerticalCenter);
+
+                string assigned = AssignedButtonsText(m.Id);
+                string sub = m.DescribeSummary() + (assigned.Length > 0 ? " · " + assigned : "");
+                Ui.Text(g, sub, Ui.Small, new Rectangle(tx, row.Y + Ui.S(28), tw, Ui.S(18)), assigned.Length > 0 ? Theme.Accent : Theme.TextSecondary,
+                    TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.VerticalCenter);
+
+                if (hov || sel)
+                {
+                    Rectangle mr = MoreRect(row);
+                    if (hov && hoverMore) Ui.FillRound(g, Theme.SurfaceHover, mr, Ui.Sf(6));
+                    Ui.Glyph(g, Glyphs.More, Ui.IconSmall, mr, hov && hoverMore ? Theme.TextPrimary : Theme.TextSecondary);
+                }
+            }
+
+            if (ContentHeight > Height && Height > 0)
+            {
+                float h = Math.Max(Ui.Sf(24), Height * Height / (float)ContentHeight);
+                float y = (Height - h) * scrollY / (float)Math.Max(1, ContentHeight - Height);
+                Ui.FillRound(g, Theme.SurfaceHover, new RectangleF(Width - Ui.Sf(6), y, Ui.Sf(3), h), Ui.Sf(1.5f));
+            }
+            g.Clip = prevClip;
         }
     }
 
@@ -3094,7 +4233,7 @@ namespace RedgearA20ControlCenter
 
         public static string Describe(AppProfile p)
         {
-            string s = p.Brightness + "%";
+            string s = p.LedOff ? "RGB Off" : (p.Brightness + "%");
             if (p.EnableDpi) s += " · " + StageDpi[Math.Max(0, Math.Min(5, p.ActiveDpiStage))] + " DPI";
             int remaps = 0;
             ButtonMap.ButtonInfo[] all = ButtonMap.All;
@@ -3106,7 +4245,7 @@ namespace RedgearA20ControlCenter
         protected override void OnPaint(PaintEventArgs e)
         {
             Graphics g = e.Graphics;
-            g.Clear(BackColor);
+            Ui.PaintParentBackground(this, g);
             g.SmoothingMode = SmoothingMode.AntiAlias;
             for (int i = 0; i < Items.Count; i++)
             {
@@ -3116,9 +4255,12 @@ namespace RedgearA20ControlCenter
                 bool active = p.Id == ActiveId;
                 AppProfile shown = active && ActiveDraft != null ? ActiveDraft : p;
                 bool hov = i == hoverIndex;
-                Color fill = active ? Theme.SurfaceElevated : (hov ? (Theme.IsDark ? Color.FromArgb(31, 34, 42) : Color.FromArgb(244, 245, 248)) : BackColor);
                 RectangleF rf = new RectangleF(row.X + 0.5f, row.Y + 0.5f, row.Width - 1, row.Height - 1);
-                Ui.FillRound(g, fill, rf, Ui.Sf(8));
+                if (active || hov)
+                {
+                    Color baseFill = active ? Theme.SurfaceElevated : (Theme.IsDark ? Theme.SurfaceHover : Color.FromArgb(236, 239, 245));
+                    Ui.FillRound(g, Color.FromArgb(205, baseFill), rf, Ui.Sf(8));
+                }
                 if (active) Ui.DrawRound(g, Theme.Accent, rf, Ui.Sf(8), 1.5f);
                 else if (Focused && ShowFocusCues && i == focusIndex) Ui.DrawRound(g, Theme.Accent, rf, Ui.Sf(8), 1f);
                 if (active && Focused && ShowFocusCues && i == focusIndex)
@@ -3126,8 +4268,16 @@ namespace RedgearA20ControlCenter
 
                 Color led = ParseHex(shown.HexColor);
                 float d = Ui.Sf(14);
-                using (SolidBrush b = new SolidBrush(led)) g.FillEllipse(b, row.X + Ui.Sf(16), row.Y + (row.Height - d) / 2f, d, d);
-                if (led.GetBrightness() > 0.85f) using (Pen pn = new Pen(Theme.Border)) g.DrawEllipse(pn, row.X + Ui.Sf(16), row.Y + (row.Height - d) / 2f, d, d);
+                if (shown.LedOff)
+                {
+                    using (SolidBrush b = new SolidBrush(Theme.SurfaceHover)) g.FillEllipse(b, row.X + Ui.Sf(16), row.Y + (row.Height - d) / 2f, d, d);
+                    using (Pen pn = new Pen(Theme.TextMuted, 1.2f)) g.DrawEllipse(pn, row.X + Ui.Sf(16), row.Y + (row.Height - d) / 2f, d, d);
+                }
+                else
+                {
+                    using (SolidBrush b = new SolidBrush(led)) g.FillEllipse(b, row.X + Ui.Sf(16), row.Y + (row.Height - d) / 2f, d, d);
+                    if (led.GetBrightness() > 0.85f) using (Pen pn = new Pen(Theme.Border)) g.DrawEllipse(pn, row.X + Ui.Sf(16), row.Y + (row.Height - d) / 2f, d, d);
+                }
 
                 int tx = row.X + Ui.S(42);
                 int tw = row.Width - Ui.S(42) - Ui.S(44);
@@ -3175,6 +4325,8 @@ namespace RedgearA20ControlCenter
         public Bitmap Image;
         public Color Led = Color.FromArgb(190, 89, 255);
         public int Brightness = 100;
+        public bool LedOff;
+        public bool FullUiGradient = true;
         public bool Connected;
         public string ProfileName = "";
         public string Readout = "";
@@ -3189,6 +4341,99 @@ namespace RedgearA20ControlCenter
         // Greyscale copy of Image for the disconnected state, built on first use.
         private Bitmap greyImage;
         private Bitmap greySource;
+
+        // Dynamically recolored copy of Image (RGB strips, scroll wheel, RG logo synced to Led / Brightness / LedOff).
+        private Bitmap tintedImage;
+        private Bitmap tintSource;
+        private int tintColorArgb;
+        private int tintBrightness;
+        private bool tintLedOff;
+
+        private Bitmap BuildTintedImage()
+        {
+            if (Image == null) return null;
+            int argb = Led.ToArgb();
+            int bri = Math.Max(5, Math.Min(100, Brightness));
+            if (tintedImage != null && tintSource == Image && tintColorArgb == argb && tintBrightness == bri && tintLedOff == LedOff)
+                return tintedImage;
+            if (tintedImage != null) tintedImage.Dispose();
+            tintSource = Image;
+            tintColorArgb = argb;
+            tintBrightness = bri;
+            tintLedOff = LedOff;
+
+            int w = Image.Width, h = Image.Height;
+            tintedImage = new Bitmap(w, h, System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
+            using (Graphics g = Graphics.FromImage(tintedImage))
+                g.DrawImageUnscaled(Image, 0, 0);
+
+            Rectangle rect = new Rectangle(0, 0, w, h);
+            System.Drawing.Imaging.BitmapData bd = tintedImage.LockBits(rect, System.Drawing.Imaging.ImageLockMode.ReadWrite, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+            try
+            {
+                int bytes = Math.Abs(bd.Stride) * h;
+                byte[] buf = new byte[bytes];
+                Marshal.Copy(bd.Scan0, buf, 0, bytes);
+
+                float bf = 0.28f + 0.72f * (bri / 100f);
+                float lr = Led.R / 255f;
+                float lg = Led.G / 255f;
+                float lb = Led.B / 255f;
+
+                for (int y = 0; y < h; y++)
+                {
+                    int row = y * bd.Stride;
+                    for (int x = 0; x < w; x++)
+                    {
+                        int idx = row + x * 4;
+                        byte a = buf[idx + 3];
+                        if (a == 0) continue;
+                        byte b = buf[idx];
+                        byte gr = buf[idx + 1];
+                        byte r = buf[idx + 2];
+
+                        int mx = r > gr ? (r > b ? r : b) : (gr > b ? gr : b);
+                        int mn = r < gr ? (r < b ? r : b) : (gr < b ? gr : b);
+                        int chroma = mx - mn;
+                        if (chroma <= 12) continue;
+
+                        float weight = Math.Min(1f, (chroma - 12) / 26f);
+                        float lum = mx / 255f;
+                        float tr, tg, tb;
+                        if (LedOff)
+                        {
+                            float off = lum * 56f;
+                            tr = off; tg = off; tb = off;
+                        }
+                        else
+                        {
+                            float glowLum = (float)Math.Pow(lum, 0.85);
+                            float scale = glowLum * bf * 255f;
+                            tr = lr * scale;
+                            tg = lg * scale;
+                            tb = lb * scale;
+                            float core = (float)Math.Pow(lum, 2.0) * 0.42f * bf;
+                            if (core > 0.01f)
+                            {
+                                tr += (255f - tr) * core;
+                                tg += (255f - tg) * core;
+                                tb += (255f - tb) * core;
+                            }
+                        }
+
+                        buf[idx]     = (byte)Math.Max(0, Math.Min(255, Math.Round(b + (tb - b) * weight)));
+                        buf[idx + 1] = (byte)Math.Max(0, Math.Min(255, Math.Round(gr + (tg - gr) * weight)));
+                        buf[idx + 2] = (byte)Math.Max(0, Math.Min(255, Math.Round(r + (tr - r) * weight)));
+                    }
+                }
+                Marshal.Copy(buf, 0, bd.Scan0, bytes);
+            }
+            finally
+            {
+                tintedImage.UnlockBits(bd);
+            }
+            return tintedImage;
+        }
 
         private Bitmap GreyImage()
         {
@@ -3217,35 +4462,81 @@ namespace RedgearA20ControlCenter
 
         protected override void Dispose(bool disposing)
         {
-            if (disposing && greyImage != null) { greyImage.Dispose(); greyImage = null; greySource = null; }
+            if (disposing)
+            {
+                if (greyImage != null) { greyImage.Dispose(); greyImage = null; greySource = null; }
+                if (tintedImage != null) { tintedImage.Dispose(); tintedImage = null; tintSource = null; }
+            }
             base.Dispose(disposing);
         }
 
-        private void PaintScene(Graphics g)
+        public static void PaintAmbientScene(Graphics g, int offsetX, int height, Color baseColor, Color ledColor, int brightness, bool ledOff, bool connected, Rectangle imageRect, bool fullUiGradient)
         {
-            float bf = Connected ? 0.35f + 0.65f * Math.Max(5, Math.Min(100, Brightness)) / 100f : 0.45f;
-            Color led = Connected ? Led : Color.FromArgb(128, 132, 140);
-            Color baseC = Color.FromArgb(12, 13, 16);
-            Color top = Theme.Blend(baseC, led, 0.50f * bf);
-            Color bottom = Theme.Blend(baseC, led, 0.10f * bf);
-            using (LinearGradientBrush lg = new LinearGradientBrush(new Rectangle(0, 0, Math.Max(1, Width), Math.Max(1, Height)), top, bottom, LinearGradientMode.Vertical))
-                g.FillRectangle(lg, 0, 0, Width, Height);
+            g.Clear(baseColor);
 
-            if (ImageRect.Width > 0)
+            bool lit = connected && !ledOff;
+            float bf = lit ? 0.35f + 0.65f * Math.Max(5, Math.Min(100, brightness)) / 100f : (connected ? 0.12f : 0.28f);
+            Color led = lit ? ledColor : (connected ? Color.FromArgb(72, 76, 84) : Color.FromArgb(128, 132, 140));
+
+            if (imageRect.Width <= 0) return;
+
+            float cx = offsetX + imageRect.X + imageRect.Width * 0.5f;
+            float cy = imageRect.Y + imageRect.Height * 0.52f;
+
+            // Wide ambient illuminance seeping through HeroPanel, Profiles, and the right-hand UI panels
+            if (fullUiGradient)
             {
-                RectangleF glow = RectangleF.Inflate(ImageRect, ImageRect.Width * 0.75f, ImageRect.Height * 0.18f);
+                float outerRx = Ui.S(980);
+                float outerRy = Ui.S(580);
+                RectangleF ambient = new RectangleF(cx - outerRx, cy - outerRy, outerRx * 2f, outerRy * 2f);
                 using (GraphicsPath gp = new GraphicsPath())
                 {
-                    gp.AddEllipse(glow);
+                    gp.AddEllipse(ambient);
                     using (PathGradientBrush pg = new PathGradientBrush(gp))
                     {
-                        pg.CenterColor = Color.FromArgb((int)(150 * bf), led);
+                        int ambientAlpha = Theme.IsDark ? (int)(130 * bf) : (int)(62 * bf);
+                        pg.CenterColor = Color.FromArgb(Math.Max(0, Math.Min(255, ambientAlpha)), led);
                         pg.SurroundColors = new Color[] { Color.FromArgb(0, led) };
-                        pg.FocusScales = new PointF(0.15f, 0.35f);
+                        pg.FocusScales = new PointF(0.08f, 0.14f);
                         g.FillPath(pg, gp);
                     }
                 }
             }
+            else if (offsetX == 0)
+            {
+                Color top = Theme.IsDark
+                    ? Theme.Blend(Theme.IsAmoled ? Color.Black : Color.FromArgb(12, 13, 16), led, 0.42f * bf)
+                    : Theme.Blend(Theme.Canvas, led, lit ? 0.26f * bf : 0.08f);
+                Color bottom = Theme.IsDark
+                    ? Theme.Blend(Theme.IsAmoled ? Color.Black : Color.FromArgb(12, 13, 16), led, 0.08f * bf)
+                    : Theme.Blend(Theme.Surface, led, lit ? 0.08f * bf : 0.02f);
+                using (LinearGradientBrush lg = new LinearGradientBrush(new Rectangle(0, 0, Ui.S(316), Math.Max(1, height)), top, bottom, LinearGradientMode.Vertical))
+                    g.FillRectangle(lg, 0, 0, Ui.S(316), height);
+            }
+
+            // Tighter inner halo directly behind the mouse silhouette
+            if ((fullUiGradient || offsetX == 0) && (!connected || !ledOff))
+            {
+                RectangleF glow = new RectangleF(offsetX + imageRect.X - imageRect.Width * 0.72f, imageRect.Y - imageRect.Height * 0.16f,
+                    imageRect.Width * 2.44f, imageRect.Height * 1.32f);
+                using (GraphicsPath gp2 = new GraphicsPath())
+                {
+                    gp2.AddEllipse(glow);
+                    using (PathGradientBrush pg2 = new PathGradientBrush(gp2))
+                    {
+                        int innerAlpha = Theme.IsDark ? (int)(115 * bf) : (int)(70 * bf);
+                        pg2.CenterColor = Color.FromArgb(Math.Max(0, Math.Min(255, innerAlpha)), led);
+                        pg2.SurroundColors = new Color[] { Color.FromArgb(0, led) };
+                        pg2.FocusScales = new PointF(0.16f, 0.36f);
+                        g.FillPath(pg2, gp2);
+                    }
+                }
+            }
+        }
+
+        private void PaintScene(Graphics g)
+        {
+            PaintAmbientScene(g, 0, Height, Theme.Surface, Led, Brightness, LedOff, Connected, ImageRect, FullUiGradient);
         }
 
         public void PaintBackgroundFor(Control child, Graphics g)
@@ -3261,26 +4552,173 @@ namespace RedgearA20ControlCenter
             Graphics g = e.Graphics;
             PaintScene(g);
             g.SmoothingMode = SmoothingMode.AntiAlias;
-            g.InterpolationMode = InterpolationMode.NearestNeighbor;
-            Bitmap img = Connected ? Image : GreyImage();
+            g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+            Bitmap img = Connected ? BuildTintedImage() : GreyImage();
             if (img != null) g.DrawImageUnscaled(img, ImageRect.X, ImageRect.Y);
+            using (Pen borderPen = new Pen(Theme.Border)) g.DrawLine(borderPen, Width - 1, 0, Width - 1, Height);
 
-            Color white = Color.White, soft = Color.FromArgb(200, 255, 255, 255), faint = Color.FromArgb(150, 255, 255, 255);
+            Color primary = Theme.IsDark ? Color.White : Theme.TextPrimary;
+            Color soft = Theme.IsDark ? Color.FromArgb(200, 255, 255, 255) : Theme.TextSecondary;
+            Color faint = Theme.IsDark ? Color.FromArgb(150, 255, 255, 255) : Theme.TextMuted;
             Ui.Text(g, "REDGEAR", Ui.Brand, new Rectangle(Ui.S(24), Ui.S(22), Ui.S(200), Ui.S(16)), soft, TextFormatFlags.SingleLine);
-            Ui.Text(g, "A20", Ui.Title, new Rectangle(Ui.S(24), Ui.S(38), Ui.S(200), Ui.S(28)), white, TextFormatFlags.SingleLine);
+            Ui.Text(g, "A20", Ui.Title, new Rectangle(Ui.S(24), Ui.S(38), Ui.S(200), Ui.S(28)), primary, TextFormatFlags.SingleLine);
 
-            Color dot = Connected ? Color.FromArgb(52, 211, 153) : Color.FromArgb(248, 113, 113);
+            Color dot = Connected ? Theme.Accent : Theme.Danger;
             using (SolidBrush b = new SolidBrush(dot)) g.FillEllipse(b, Ui.Sf(25), Ui.Sf(76), Ui.Sf(8), Ui.Sf(8));
             Ui.Text(g, Connected ? "Connected" : "Not connected", Ui.Small, new Rectangle(Ui.S(40), Ui.S(70), Ui.S(160), Ui.S(20)), soft,
                 TextFormatFlags.SingleLine | TextFormatFlags.VerticalCenter);
 
-            Ui.Text(g, ProfileName, Ui.HeroName, new Rectangle(Ui.S(16), Ui.S(470), Width - Ui.S(32), Ui.S(28)), white,
+            Ui.Text(g, ProfileName, Ui.HeroName, new Rectangle(Ui.S(16), Ui.S(470), Width - Ui.S(32), Ui.S(28)), primary,
                 TextFormatFlags.HorizontalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.VerticalCenter);
             Ui.Text(g, Readout, Ui.Small, new Rectangle(Ui.S(16), Ui.S(500), Width - Ui.S(32), Ui.S(20)), faint,
                 TextFormatFlags.HorizontalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.VerticalCenter);
 
-            Ui.Text(g, Version, Ui.Small, new Rectangle(Width - Ui.S(120), Height - Ui.S(52), Ui.S(96), Ui.S(32)), faint,
+            Ui.Text(g, Version, Ui.Small, new Rectangle(Width - Ui.S(156), Height - Ui.S(52), Ui.S(136), Ui.S(32)), faint,
                 TextFormatFlags.Right | TextFormatFlags.SingleLine | TextFormatFlags.VerticalCenter);
+        }
+    }
+
+    // Column panel that continues HeroPanel's ambient LED illuminance seamlessly across UI sections.
+    public class AmbientPanel : Panel, IBackgroundPainter
+    {
+        public HeroPanel Hero;
+        public Color BaseColor = Color.Empty;
+        public bool DrawRightBorder;
+
+        public AmbientPanel()
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+        }
+
+        private Color ResolvedBase() { return BaseColor.IsEmpty ? Theme.Canvas : BaseColor; }
+
+        protected override void OnPaintBackground(PaintEventArgs e)
+        {
+            if (Hero != null && Hero.FullUiGradient)
+                HeroPanel.PaintAmbientScene(e.Graphics, -Left, Height, ResolvedBase(), Hero.Led, Hero.Brightness, Hero.LedOff, Hero.Connected, Hero.ImageRect, true);
+            else
+                e.Graphics.Clear(ResolvedBase());
+        }
+
+        public void PaintBackgroundFor(Control child, Graphics g)
+        {
+            GraphicsState st = g.Save();
+            g.TranslateTransform(-child.Left, -child.Top);
+            if (Hero != null && Hero.FullUiGradient)
+                HeroPanel.PaintAmbientScene(g, -Left, Height, ResolvedBase(), Hero.Led, Hero.Brightness, Hero.LedOff, Hero.Connected, Hero.ImageRect, true);
+            else
+                g.Clear(ResolvedBase());
+            g.Restore(st);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            base.OnPaint(e);
+            if (DrawRightBorder)
+                using (Pen p = new Pen(Theme.Border)) e.Graphics.DrawLine(p, Width - 1, 0, Width - 1, Height);
+        }
+    }
+
+    // Sub-panel (tab pages, actions bar, settings) that forwards ambient background painting to its parent.
+    public class PagePanel : Panel, IBackgroundPainter
+    {
+        public PagePanel()
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+        }
+
+        protected override void OnPaintBackground(PaintEventArgs e)
+        {
+            Ui.PaintParentBackground(this, e.Graphics);
+        }
+
+        public void PaintBackgroundFor(Control child, Graphics g)
+        {
+            GraphicsState st = g.Save();
+            g.TranslateTransform(-child.Left, -child.Top);
+            Ui.PaintParentBackground(this, g);
+            g.Restore(st);
+        }
+    }
+
+    // Double-buffered slide + crossfade overlay for smooth tab transitions without child-control flicker.
+    public class TabTransitionOverlay : Control
+    {
+        private Bitmap oldBmp, newBmp;
+        private int dir = 1;
+        private float progress = 1f;
+        private readonly System.Windows.Forms.Timer timer;
+        private readonly Stopwatch clock = new Stopwatch();
+        private const int DURATION_MS = 145;
+
+        public TabTransitionOverlay()
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            Visible = false;
+            TabStop = false;
+            timer = new System.Windows.Forms.Timer { Interval = 15 };
+            timer.Tick += delegate
+            {
+                float t = Math.Min(1f, clock.ElapsedMilliseconds / (float)DURATION_MS);
+                progress = 1f - (1f - t) * (1f - t) * (1f - t);
+                Invalidate();
+                if (t >= 1f) Stop();
+            };
+        }
+
+        public void Start(Bitmap fromBmp, Bitmap toBmp, int direction)
+        {
+            Stop();
+            oldBmp = fromBmp;
+            newBmp = toBmp;
+            dir = direction >= 0 ? 1 : -1;
+            progress = 0f;
+            Visible = true;
+            BringToFront();
+            clock.Restart();
+            timer.Start();
+            Invalidate();
+        }
+
+        public void Stop()
+        {
+            timer.Stop();
+            Visible = false;
+            if (oldBmp != null) { oldBmp.Dispose(); oldBmp = null; }
+            if (newBmp != null) { newBmp.Dispose(); newBmp = null; }
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                Stop();
+                timer.Dispose();
+            }
+            base.Dispose(disposing);
+        }
+
+        private static void DrawFaded(Graphics g, Bitmap bmp, float x, float alpha)
+        {
+            if (bmp == null || alpha <= 0.01f) return;
+            System.Drawing.Imaging.ColorMatrix cm = new System.Drawing.Imaging.ColorMatrix();
+            cm.Matrix33 = Math.Max(0f, Math.Min(1f, alpha));
+            using (System.Drawing.Imaging.ImageAttributes ia = new System.Drawing.Imaging.ImageAttributes())
+            {
+                ia.SetColorMatrix(cm);
+                g.DrawImage(bmp, new Rectangle((int)Math.Round(x), 0, bmp.Width, bmp.Height),
+                    0, 0, bmp.Width, bmp.Height, GraphicsUnit.Pixel, ia);
+            }
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            Ui.PaintParentBackground(this, g);
+            float outShift = -dir * Ui.Sf(16) * progress;
+            float inShift = dir * Ui.Sf(22) * (1f - progress);
+            DrawFaded(g, oldBmp, outShift, 1f - progress);
+            DrawFaded(g, newBmp, inShift, progress);
         }
     }
 
@@ -3300,18 +4738,22 @@ namespace RedgearA20ControlCenter
         private UiButton btnGitHub, btnSettings, btnHeroUpdate, btnUpdatePill;
         private Panel pnlProfiles, pnlRight, pnlActions, pnlSettings;
         private Panel[] pages;
+        private TabTransitionOverlay tabOverlay;
         private ProfileListView profileList;
         private UiButton btnNewProfile;
         private Label lblPageTitle, lblPageSubtitle, lblDirty;
         private UiButton btnPreview, btnSave;
         private UiTabBar tabBar;
-        private int currentPage = 0; // 0 Lighting, 1 DPI, 2 Buttons, 3 Settings
+        private int currentPage = 0; // 0 Lighting, 1 DPI, 2 Buttons, 3 Macros, 4 Settings
         private int lastTabPage = 0;
         private string statusText;
 
         // Lighting
+        private UiButton btnLedOff;
         private SwatchRow swatches;
+        private RoundPanel hexBoxLighting;
         private TextBox txtHex;
+        private UiButton btnPickColor;
         private UiSlider sliderBrightness;
         private Label lblBrightnessVal;
         // DPI
@@ -3321,8 +4763,12 @@ namespace RedgearA20ControlCenter
         // Buttons
         private BindingListView bindingList;
         private UiButton btnButtonDefaults;
+        // Macros
+        private MacroListView macroList;
+        private UiButton btnNewMacro, btnEditMacro, btnDupMacro, btnDelMacro;
         // Settings
         private UiSegmented segTheme;
+        private UiToggle tglFullGradient;
         private OptionCard rbStealth, rbTrayAgent, rbDisabled;
         private Label lblUpdateStatus;
         private UiButton btnCheckUpdates, btnFactoryReset;
@@ -3380,6 +4826,7 @@ namespace RedgearA20ControlCenter
         private AppProfile currentProfile; // saved active profile (what the watcher applies)
         private AppProfile draft;          // editor copy of the active profile
         private ProfileLibrary library;
+        private MacroLibrary macroLibrary;
         private bool mouseShowsDraft = false;
         private bool startHidden = false;
         private bool isStealth = false;
@@ -4282,7 +5729,7 @@ namespace RedgearA20ControlCenter
 
         private void InitForm()
         {
-            this.Text = "Redgear A20 Control Center " + UpdateManager.Display(UpdateManager.CurrentVersion);
+            this.Text = "Redgear A20 Control Center " + UpdateManager.CurrentDisplay;
             this.AutoScaleMode = AutoScaleMode.None;
             this.StartPosition = FormStartPosition.CenterScreen;
             this.FormBorderStyle = FormBorderStyle.FixedSingle;
@@ -4345,9 +5792,10 @@ namespace RedgearA20ControlCenter
             uiBuilt = true;
             if (currentProfile == null) currentProfile = new AppProfile();
             if (library == null) library = ProfileLibrary.Load(currentProfile);
+            if (macroLibrary == null) macroLibrary = MacroLibrary.Load();
             if (draft == null) { draft = currentProfile.Clone(); mouseShowsDraft = false; }
 
-            Theme.Apply(Theme.ResolveDark(currentProfile.ThemePref));
+            Theme.ApplyMode(Theme.ResolveMode(currentProfile.ThemePref));
             Ui.Init(GetWindowScale());
 
             SuspendLayout();
@@ -4391,15 +5839,17 @@ namespace RedgearA20ControlCenter
             if (tips != null) { tips.Dispose(); tips = null; }
             if (heroImage != null) { heroImage.Dispose(); heroImage = null; }
 
+            if (tabOverlay != null) tabOverlay.Stop();
             hero = null; btnGitHub = btnSettings = btnHeroUpdate = btnUpdatePill = null;
-            pnlProfiles = pnlRight = pnlActions = pnlSettings = null; pages = null;
+            pnlProfiles = pnlRight = pnlActions = pnlSettings = null; pages = null; tabOverlay = null;
             profileList = null; btnNewProfile = null;
             lblPageTitle = lblPageSubtitle = lblDirty = null;
             btnPreview = btnSave = null; tabBar = null;
-            swatches = null; txtHex = null; sliderBrightness = null; lblBrightnessVal = null;
+            swatches = null; hexBoxLighting = null; txtHex = null; btnPickColor = null; sliderBrightness = null; lblBrightnessVal = null; btnLedOff = null;
             tglDpi = null; stageTiles = null; btnTestDpi = null;
             bindingList = null; btnButtonDefaults = null;
-            segTheme = null; rbStealth = rbTrayAgent = rbDisabled = null;
+            macroList = null; btnNewMacro = btnEditMacro = btnDupMacro = btnDelMacro = null;
+            segTheme = null; tglFullGradient = null; rbStealth = rbTrayAgent = rbDisabled = null;
             lblUpdateStatus = null; btnCheckUpdates = btnFactoryReset = null; rtbLog = null;
         }
 
@@ -4409,6 +5859,7 @@ namespace RedgearA20ControlCenter
             DisposeUiControls();
             draft = null;
             library = null;
+            macroLibrary = null;
             mouseShowsDraft = false;
             TrimMemory();
         }
@@ -4438,7 +5889,7 @@ namespace RedgearA20ControlCenter
             {
                 BeginInvoke(new Action(delegate
                 {
-                    if (uiBuilt && Theme.ResolveDark(0) != Theme.IsDark) ScheduleRebuild();
+                    if (uiBuilt && Theme.ResolveMode(0) != Theme.ResolvedMode) ScheduleRebuild();
                 }));
             }
             catch { }
@@ -4455,7 +5906,7 @@ namespace RedgearA20ControlCenter
                 Bounds = bounds,
                 AutoSize = false,
                 UseMnemonic = false,
-                BackColor = parent.BackColor
+                BackColor = parent is IBackgroundPainter ? Color.Transparent : parent.BackColor
             };
             parent.Controls.Add(l);
             return l;
@@ -4488,7 +5939,8 @@ namespace RedgearA20ControlCenter
             hero = new HeroPanel
             {
                 Bounds = Ui.R(0, 0, 316, 640),
-                Version = UpdateManager.Display(UpdateManager.CurrentVersion),
+                Version = UpdateManager.CurrentDisplay,
+                FullUiGradient = currentProfile != null ? currentProfile.FullUiGradient : true,
                 Connected = !string.IsNullOrEmpty(cachedDevicePath)
             };
             heroImage = LoadHeroImage(Ui.S(300));
@@ -4501,7 +5953,7 @@ namespace RedgearA20ControlCenter
             btnGitHub.Click += delegate { UpdateManager.OpenInBrowser(REPO_URL); };
 
             btnSettings = MakeButton(hero, UiButtonKind.HeroIcon, "", Glyphs.Settings, Ui.R(66, 580, 40, 40), "Settings");
-            btnSettings.Click += delegate { ShowPage(currentPage == 3 ? lastTabPage : 3); };
+            btnSettings.Click += delegate { ShowPage(currentPage == 4 ? lastTabPage : 4); };
 
             btnHeroUpdate = MakeButton(hero, UiButtonKind.HeroIcon, "", Glyphs.Refresh, Ui.R(112, 580, 40, 40), "Check for updates");
             btnHeroUpdate.Click += async delegate { await CheckForUpdatesAsync(interactive: true); };
@@ -4516,11 +5968,7 @@ namespace RedgearA20ControlCenter
 
         private void BuildProfilesColumn()
         {
-            pnlProfiles = new Panel { Bounds = Ui.R(316, 0, 264, 640), BackColor = Theme.Surface };
-            pnlProfiles.Paint += delegate(object s, PaintEventArgs e)
-            {
-                using (Pen p = new Pen(Theme.Border)) e.Graphics.DrawLine(p, pnlProfiles.Width - 1, 0, pnlProfiles.Width - 1, pnlProfiles.Height);
-            };
+            pnlProfiles = new AmbientPanel { Bounds = Ui.R(316, 0, 264, 640), BackColor = Theme.Surface, Hero = hero, BaseColor = Theme.Surface, DrawRightBorder = true };
 
             MakeLabel(pnlProfiles, "Profiles", Ui.Title, Theme.TextPrimary, Ui.R(24, 22, 170, 30));
             MakeLabel(pnlProfiles, "Click a profile to apply it", Ui.Small, Theme.TextSecondary, Ui.R(24, 54, 190, 20));
@@ -4540,26 +5988,30 @@ namespace RedgearA20ControlCenter
 
         private void BuildRightColumn()
         {
-            pnlRight = new Panel { Bounds = Ui.R(580, 0, 480, 640), BackColor = Theme.Canvas };
+            pnlRight = new AmbientPanel { Bounds = Ui.R(580, 0, 480, 640), BackColor = Theme.Canvas, Hero = hero, BaseColor = Theme.Canvas };
 
             lblPageTitle = MakeLabel(pnlRight, "", Ui.Title, Theme.TextPrimary, Ui.R(32, 22, 416, 30));
             lblPageSubtitle = MakeLabel(pnlRight, "", Ui.Subtitle, Theme.TextSecondary, Ui.R(32, 54, 416, 20));
 
-            pages = new Panel[3];
-            for (int i = 0; i < 3; i++)
+            pages = new Panel[4];
+            for (int i = 0; i < 4; i++)
             {
-                pages[i] = new Panel { Bounds = Ui.R(0, 84, 480, 428), BackColor = Theme.Canvas, Visible = false };
+                pages[i] = new PagePanel { Bounds = Ui.R(0, 84, 480, 428), BackColor = Theme.Canvas, Visible = false };
                 pnlRight.Controls.Add(pages[i]);
             }
             BuildLightingPage(pages[0]);
             BuildDpiPage(pages[1]);
             BuildButtonsPage(pages[2]);
+            BuildMacrosPage(pages[3]);
 
-            pnlSettings = new Panel { Bounds = Ui.R(0, 84, 480, 492), BackColor = Theme.Canvas, AutoScroll = true, Visible = false };
+            tabOverlay = new TabTransitionOverlay { Bounds = Ui.R(0, 84, 480, 428) };
+            pnlRight.Controls.Add(tabOverlay);
+
+            pnlSettings = new PagePanel { Bounds = Ui.R(0, 84, 480, 492), BackColor = Theme.Canvas, AutoScroll = true, Visible = false };
             BuildSettingsPage(pnlSettings);
             pnlRight.Controls.Add(pnlSettings);
 
-            pnlActions = new Panel { Bounds = Ui.R(0, 512, 480, 64), BackColor = Theme.Canvas };
+            pnlActions = new PagePanel { Bounds = Ui.R(0, 512, 480, 64), BackColor = Theme.Canvas };
             lblDirty = MakeLabel(pnlActions, "", Ui.Small, Theme.Warning, Ui.R(32, 0, 160, 64));
             lblDirty.TextAlign = ContentAlignment.MiddleLeft;
             lblDirty.AutoEllipsis = true;
@@ -4569,7 +6021,7 @@ namespace RedgearA20ControlCenter
             btnSave.Click += BtnSave_Click;
             pnlRight.Controls.Add(pnlActions);
 
-            tabBar = new UiTabBar(new string[] { "Lighting", "DPI", "Buttons" }, new string[] { Glyphs.Lighting, Glyphs.Dpi, Glyphs.Buttons })
+            tabBar = new UiTabBar(new string[] { "Lighting", "DPI", "Buttons", "Macros" }, new string[] { Glyphs.Lighting, Glyphs.Dpi, Glyphs.Buttons, Glyphs.Macros })
             {
                 Bounds = Ui.R(0, 576, 480, 64),
                 AccessibleName = "Settings sections"
@@ -4588,7 +6040,7 @@ namespace RedgearA20ControlCenter
             swatches.CustomRequested += delegate { PickCustomColor(); };
             p.Controls.Add(swatches);
 
-            RoundPanel hexBox = new RoundPanel { Bounds = Ui.R(32, 92, 132, 36), Fill = Theme.SurfaceElevated, Stroke = Theme.Border, BackColor = Theme.SurfaceElevated };
+            hexBoxLighting = new RoundPanel { Bounds = Ui.R(32, 92, 132, 36), Fill = Theme.SurfaceElevated, Stroke = Theme.Border, BackColor = Theme.SurfaceElevated };
             txtHex = new TextBox
             {
                 BorderStyle = BorderStyle.None,
@@ -4605,11 +6057,11 @@ namespace RedgearA20ControlCenter
             {
                 if (e.KeyCode == Keys.Enter) { e.SuppressKeyPress = true; CommitHexEdit(true); }
             };
-            hexBox.Controls.Add(txtHex);
-            p.Controls.Add(hexBox);
+            hexBoxLighting.Controls.Add(txtHex);
+            p.Controls.Add(hexBoxLighting);
 
-            UiButton btnPick = MakeButton(p, UiButtonKind.Secondary, "Custom colour", Glyphs.Color, Ui.R(176, 92, 150, 36), "Open the colour picker");
-            btnPick.Click += delegate { PickCustomColor(); };
+            btnPickColor = MakeButton(p, UiButtonKind.Secondary, "Custom colour", Glyphs.Color, Ui.R(176, 92, 150, 36), "Open the colour picker");
+            btnPickColor.Click += delegate { PickCustomColor(); };
 
             Caption(p, "Brightness", 32, 156);
             lblBrightnessVal = MakeLabel(p, "", Ui.BodyBold, Theme.Accent, Ui.R(348, 152, 100, 22));
@@ -4627,6 +6079,27 @@ namespace RedgearA20ControlCenter
 
             Note(p, "Colour and brightness apply to all six DPI stages as a static light. Preview sends them to the mouse's RAM; Save Profile also restores them on replug and reboot.",
                 32, 232, 60, Theme.TextSecondary);
+
+            btnLedOff = MakeButton(p, UiButtonKind.Danger, "LED Off", Glyphs.Power, Ui.R(316, 376, 132, 36), "Turn the mouse RGB LEDs off or back on (Cmd 0x13 mode 0x87)");
+            btnLedOff.Click += BtnLedOff_Click;
+        }
+
+        private async void BtnLedOff_Click(object sender, EventArgs e)
+        {
+            if (isSavingInProgress || draft == null) return;
+            draft.LedOff = !draft.LedOff;
+            UpdateLightingEnabledState();
+            OnDraftChanged();
+
+            if (!string.IsNullOrEmpty(cachedDevicePath))
+            {
+                bool ok = await ApplyProfileAsync(draft.Clone(), false, true);
+                if (ok)
+                {
+                    mouseShowsDraft = true;
+                    SetStatus(draft.LedOff ? "LED turned off · Save to keep" : "LED turned on · Save to keep");
+                }
+            }
         }
 
         private void BuildDpiPage(Panel p)
@@ -4676,9 +6149,34 @@ namespace RedgearA20ControlCenter
             p.Controls.Add(bindingList);
             btnButtonDefaults = MakeButton(p, UiButtonKind.Secondary, "Restore defaults", Glyphs.Undo, Ui.R(32, 324, 180, 36), "Set every button back to its factory action");
             btnButtonDefaults.Click += delegate { RestoreDefaultBindings(); };
-            Note(p, "Click a button to change its action, then Preview or Save Profile. Keyboard shortcuts work only while the app runs (Stealth watcher or Tray agent).",
+            Note(p, "Click a button to change its action, shortcut or macro, then Preview or Save Profile. Shortcuts and macros work while the app runs.",
                 32, 368, 36, Theme.TextSecondary);
             Note(p, "Experimental (Cmd 0x10) · replug the mouse to reset its buttons.", 32, 406, 20, Theme.Warning);
+        }
+
+        private void BuildMacrosPage(Panel p)
+        {
+            Note(p, "Create reusable key, mouse and delay sequences, then assign them to any remappable button on the Buttons tab.",
+                32, 4, 36, Theme.TextSecondary);
+
+            macroList = new MacroListView { Bounds = Ui.R(32, 46, 416, 276), AccessibleName = "Saved macros" };
+            macroList.SelectedIndexChanged += delegate { UpdateMacroButtonsState(); };
+            macroList.EditRequested += EditMacro;
+            macroList.DeleteRequested += DeleteMacro;
+            macroList.MenuRequested += ShowMacroMenu;
+            p.Controls.Add(macroList);
+
+            btnNewMacro = MakeButton(p, UiButtonKind.Primary, "New Macro", Glyphs.Add, Ui.R(32, 334, 118, 36), "Create a new macro");
+            btnNewMacro.Click += delegate { NewMacro(); };
+            btnEditMacro = MakeButton(p, UiButtonKind.Secondary, "Edit", Glyphs.Edit, Ui.R(158, 334, 86, 36), "Edit the selected macro");
+            btnEditMacro.Click += delegate { if (macroList.SelectedItem != null) EditMacro(macroList.SelectedItem.Id); };
+            btnDupMacro = MakeButton(p, UiButtonKind.Secondary, "Duplicate", Glyphs.Copy, Ui.R(252, 334, 102, 36), "Duplicate the selected macro");
+            btnDupMacro.Click += delegate { if (macroList.SelectedItem != null) DuplicateMacro(macroList.SelectedItem.Id); };
+            btnDelMacro = MakeButton(p, UiButtonKind.Danger, "Delete", Glyphs.Delete, Ui.R(362, 334, 86, 36), "Delete the selected macro");
+            btnDelMacro.Click += delegate { if (macroList.SelectedItem != null) DeleteMacro(macroList.SelectedItem.Id); };
+
+            Note(p, "Double-click a macro to edit its steps. Keyboard steps use the mouse's own USB keyboard (Cmd 0x15); keep Stealth watcher or Tray agent running.",
+                32, 380, 40, Theme.TextSecondary);
         }
 
         private void BuildSettingsPage(Panel p)
@@ -4687,22 +6185,30 @@ namespace RedgearA20ControlCenter
 
             Caption(p, "Theme", 32, 8);
             segTheme = new UiSegmented { Bounds = Ui.R(32, 32, 416, 40), AccessibleName = "Theme" };
-            segTheme.Items = new string[] { "Dark", "Light", "System" };
+            segTheme.Items = new string[] { "Dark", "AMOLED", "Light", "System" };
             segTheme.SelectedIndexChanged += delegate
             {
                 if (suppressUiEvents) return;
-                int[] prefs = { 1, 2, 0 };
-                SetThemePref(prefs[Math.Max(0, Math.Min(2, segTheme.SelectedIndex))]);
+                int[] prefs = { 1, 3, 2, 0 };
+                SetThemePref(prefs[Math.Max(0, Math.Min(3, segTheme.SelectedIndex))]);
             };
             p.Controls.Add(segTheme);
 
-            Caption(p, "Background mode", 32, 96);
+            tglFullGradient = new UiToggle("Full-UI ambient lighting") { Bounds = Ui.R(32, 84, 416, 32) };
+            tglFullGradient.CheckedChanged += delegate
+            {
+                if (suppressUiEvents) return;
+                SetFullUiGradient(tglFullGradient.Checked);
+            };
+            p.Controls.Add(tglFullGradient);
+
+            Caption(p, "Background mode", 32, 134);
             rbStealth = new OptionCard("Stealth watcher", "Invisible, no tray icon (~1.8 MB RAM). Re-applies your active profile on reboot, wake and replug.", "Recommended")
-            { Bounds = Ui.R(32, 120, 416, 76) };
+            { Bounds = Ui.R(32, 158, 416, 76) };
             rbTrayAgent = new OptionCard("Tray agent", "The same auto-apply, with a tray icon for quick access (~2.7 MB RAM).", null)
-            { Bounds = Ui.R(32, 204, 416, 76) };
+            { Bounds = Ui.R(32, 242, 416, 76) };
             rbDisabled = new OptionCard("Off", "Settings live in the mouse's RAM only and reset when it is unplugged or the PC restarts.", null)
-            { Bounds = Ui.R(32, 288, 416, 76) };
+            { Bounds = Ui.R(32, 326, 416, 76) };
             OptionCard[] cards = { rbStealth, rbTrayAgent, rbDisabled };
             PersistenceMode[] modes = { PersistenceMode.StealthWatcher, PersistenceMode.TrayAgent, PersistenceMode.Disabled };
             for (int i = 0; i < cards.Length; i++)
@@ -4713,14 +6219,14 @@ namespace RedgearA20ControlCenter
                 p.Controls.Add(c);
             }
 
-            Caption(p, "Updates", 32, 388);
-            lblUpdateStatus = MakeLabel(p, "", Ui.Body, Theme.TextSecondary, Ui.R(32, 410, 260, 40));
+            Caption(p, "Updates", 32, 426);
+            lblUpdateStatus = MakeLabel(p, "", Ui.Body, Theme.TextSecondary, Ui.R(32, 448, 260, 40));
             lblUpdateStatus.TextAlign = ContentAlignment.MiddleLeft;
-            btnCheckUpdates = MakeButton(p, UiButtonKind.Secondary, "Check for Updates", Glyphs.Refresh, Ui.R(288, 412, 160, 36), "Check GitHub for a newer stable version");
+            btnCheckUpdates = MakeButton(p, UiButtonKind.Secondary, "Check for Updates", Glyphs.Refresh, Ui.R(288, 450, 160, 36), "Check GitHub for a newer stable version");
             btnCheckUpdates.Click += async delegate { await CheckForUpdatesAsync(interactive: true); };
 
-            Caption(p, "Diagnostics · USB packet log", 32, 472);
-            RoundPanel term = new RoundPanel { Bounds = Ui.R(32, 496, 416, 200), Fill = Theme.TerminalBg, Stroke = Theme.Border, BackColor = Theme.TerminalBg };
+            Caption(p, "Diagnostics · USB packet log", 32, 510);
+            RoundPanel term = new RoundPanel { Bounds = Ui.R(32, 534, 416, 200), Fill = Theme.TerminalBg, Stroke = Theme.Border, BackColor = Theme.TerminalBg };
             rtbLog = new RichTextBox
             {
                 Bounds = Ui.R(10, 10, 396, 180),
@@ -4734,7 +6240,7 @@ namespace RedgearA20ControlCenter
             };
             term.Controls.Add(rtbLog);
             p.Controls.Add(term);
-            UiButton btnCopyLog = MakeButton(p, UiButtonKind.Secondary, "Copy", Glyphs.Copy, Ui.R(32, 706, 100, 32), "Copy the log to the clipboard");
+            UiButton btnCopyLog = MakeButton(p, UiButtonKind.Secondary, "Copy", Glyphs.Copy, Ui.R(32, 744, 100, 32), "Copy the log to the clipboard");
             btnCopyLog.Click += delegate
             {
                 if (rtbLog == null || rtbLog.TextLength == 0) return;
@@ -4744,20 +6250,20 @@ namespace RedgearA20ControlCenter
                     MessageBox.Show("Could not copy the log to the clipboard:\n\n" + ex.Message, "Clipboard Busy", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 }
             };
-            UiButton btnClearLog = MakeButton(p, UiButtonKind.Ghost, "Clear", Glyphs.Delete, Ui.R(140, 706, 92, 32), "Clear the log");
+            UiButton btnClearLog = MakeButton(p, UiButtonKind.Ghost, "Clear", Glyphs.Delete, Ui.R(140, 744, 92, 32), "Clear the log");
             btnClearLog.Click += delegate
             {
                 lock (logLines) logLines.Clear();
                 if (rtbLog != null) rtbLog.Clear();
             };
 
-            Caption(p, "Device", 32, 762);
-            btnFactoryReset = MakeButton(p, UiButtonKind.Danger, "Factory reset mouse", Glyphs.Undo, Ui.R(32, 786, 200, 36), "Restore the stock breathing colours on the mouse");
+            Caption(p, "Device", 32, 800);
+            btnFactoryReset = MakeButton(p, UiButtonKind.Danger, "Factory reset mouse", Glyphs.Undo, Ui.R(32, 824, 200, 36), "Restore the stock breathing colours on the mouse");
             btnFactoryReset.Click += BtnReset_Click;
-            UiButton btnExitDriver = MakeButton(p, UiButtonKind.Secondary, "Exit driver", Glyphs.Power, Ui.R(244, 786, 140, 36), "Stop the background driver completely");
+            UiButton btnExitDriver = MakeButton(p, UiButtonKind.Secondary, "Exit driver", Glyphs.Power, Ui.R(244, 824, 140, 36), "Stop the background driver completely");
             btnExitDriver.Click += delegate { ConfirmExitDriver(); };
             Note(p, "Factory reset keeps your saved profiles. Exit driver stops auto-apply until the Control Center is opened again; closing the window with [X] keeps it running.",
-                32, 830, 52, Theme.TextSecondary);
+                32, 868, 52, Theme.TextSecondary);
 
             if (Theme.IsDark)
             {
@@ -4767,35 +6273,70 @@ namespace RedgearA20ControlCenter
         }
 
         // ─── PAGES ───
-        private static readonly string[] PageTitles = { "Lighting", "DPI", "Buttons", "Settings" };
+        private static readonly string[] PageTitles = { "Lighting", "DPI", "Buttons", "Macros", "Settings" };
         private static readonly string[] PageSubtitles = {
-            "Static LED colour and brightness",
+            "Static LED colour, brightness and RGB power",
             "Sensor stage sent with the profile",
             "Hardware button remapping",
+            "Create and manage button macros",
             "Appearance, background mode and updates"
         };
+
+        private static Bitmap CaptureControl(Control c)
+        {
+            if (c == null || c.Width <= 0 || c.Height <= 0) return null;
+            Bitmap bmp = new Bitmap(c.Width, c.Height, System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
+            c.DrawToBitmap(bmp, new Rectangle(0, 0, c.Width, c.Height));
+            return bmp;
+        }
 
         private void ShowPage(int page)
         {
             if (!uiBuilt) return;
-            page = Math.Max(0, Math.Min(3, page));
-            if (page != 3) lastTabPage = page;
-            bool changed = page != currentPage;
+            page = Math.Max(0, Math.Min(4, page));
+            if (page != 4) lastTabPage = page;
+            int prevPage = currentPage;
+            bool changed = page != prevPage;
             currentPage = page;
+
+            bool animate = changed && this.Visible && tabOverlay != null &&
+                prevPage >= 0 && prevPage < pages.Length && page >= 0 && page < pages.Length;
+            Bitmap fromBmp = null;
+            if (animate)
+            {
+                tabOverlay.Stop();
+                fromBmp = CaptureControl(pages[prevPage]);
+            }
+            else if (tabOverlay != null)
+            {
+                tabOverlay.Stop();
+            }
+
             SuspendLayout();
             for (int i = 0; i < pages.Length; i++) pages[i].Visible = i == page;
-            pnlSettings.Visible = page == 3;
-            pnlActions.Visible = page != 3;
+            pnlSettings.Visible = page == 4;
+            pnlActions.Visible = page != 4;
             ResumeLayout(false);
-            tabBar.SelectedIndex = page == 3 ? -1 : page;
-            btnSettings.Active = page == 3;
+            tabBar.SelectedIndex = page == 4 ? -1 : page;
+            btnSettings.Active = page == 4;
             btnSettings.Invalidate();
             lblPageTitle.Text = PageTitles[page];
             lblPageSubtitle.Text = PageSubtitles[page];
-            if (page == 3)
+            if (page == 4)
             {
                 FillLog();
                 if (changed) pnlSettings.AutoScrollPosition = Point.Empty;
+            }
+            else if (animate && fromBmp != null)
+            {
+                pages[page].PerformLayout();
+                Bitmap toBmp = CaptureControl(pages[page]);
+                if (toBmp != null) tabOverlay.Start(fromBmp, toBmp, page > prevPage ? 1 : -1);
+                else fromBmp.Dispose();
+            }
+            else if (fromBmp != null)
+            {
+                fromBmp.Dispose();
             }
         }
 
@@ -4816,13 +6357,23 @@ namespace RedgearA20ControlCenter
                 txtHex.Text = FormatHexColor(c);
                 sliderBrightness.Value = Math.Max(5, Math.Min(100, draft.Brightness));
                 lblBrightnessVal.Text = sliderBrightness.Value + "%";
+                UpdateLightingEnabledState();
                 tglDpi.Checked = draft.EnableDpi;
                 int stage = Math.Max(0, Math.Min(5, draft.ActiveDpiStage));
                 for (int i = 0; i < stageTiles.Length; i++) stageTiles[i].Checked = i == stage;
                 UpdateDpiEnabledState();
+                bindingList.Macros = macroLibrary;
                 bindingList.Profile = draft;
+                if (macroList != null && macroLibrary != null)
+                {
+                    macroList.Profile = draft;
+                    macroList.Items = macroLibrary.Items;
+                    macroList.RefreshItems();
+                }
+                UpdateMacroButtonsState();
                 int pref = currentProfile.ThemePref;
-                segTheme.SelectedIndex = pref == 1 ? 0 : (pref == 2 ? 1 : 2);
+                segTheme.SelectedIndex = pref == 1 ? 0 : (pref == 3 ? 1 : (pref == 2 ? 2 : 3));
+                tglFullGradient.Checked = currentProfile.FullUiGradient;
                 rbStealth.Checked = currentProfile.Mode == PersistenceMode.StealthWatcher;
                 rbTrayAgent.Checked = currentProfile.Mode == PersistenceMode.TrayAgent;
                 rbDisabled.Checked = currentProfile.Mode == PersistenceMode.Disabled;
@@ -4832,6 +6383,21 @@ namespace RedgearA20ControlCenter
                 suppressUiEvents = false;
             }
             RefreshDraftState();
+        }
+
+        private void UpdateLightingEnabledState()
+        {
+            if (btnLedOff == null || draft == null) return;
+            bool on = !draft.LedOff;
+            swatches.Enabled = on;
+            txtHex.Enabled = on;
+            btnPickColor.Enabled = on;
+            sliderBrightness.Enabled = on;
+            lblBrightnessVal.ForeColor = on ? Theme.Accent : Theme.TextDisabled;
+            btnLedOff.Kind = on ? UiButtonKind.Danger : UiButtonKind.Primary;
+            btnLedOff.Glyph = on ? Glyphs.Power : Glyphs.Lighting;
+            btnLedOff.Text = on ? "LED Off" : "LED On";
+            btnLedOff.Invalidate();
         }
 
         private void UpdateDpiEnabledState()
@@ -4848,10 +6414,14 @@ namespace RedgearA20ControlCenter
             bool dirty = IsDirty();
             hero.Led = ParseColor(draft.HexColor);
             hero.Brightness = draft.Brightness;
+            hero.LedOff = draft.LedOff;
+            hero.FullUiGradient = currentProfile != null ? currentProfile.FullUiGradient : true;
             hero.ProfileName = currentProfile.Name;
-            hero.Readout = FormatHexColor(hero.Led) + " · " + ProfileListView.Describe(draft);
+            hero.Readout = draft.LedOff ? ProfileListView.Describe(draft) : (FormatHexColor(hero.Led) + " · " + ProfileListView.Describe(draft));
             hero.Connected = !string.IsNullOrEmpty(cachedDevicePath);
             hero.Invalidate(true);
+            if (pnlProfiles != null) pnlProfiles.Invalidate(true);
+            if (pnlRight != null) pnlRight.Invalidate(true);
 
             profileList.Items = library.Items;
             profileList.ActiveId = currentProfile.Id;
@@ -4869,8 +6439,26 @@ namespace RedgearA20ControlCenter
                 lblDirty.Text = statusText ?? "";
                 lblDirty.ForeColor = Theme.Accent;
             }
+            bindingList.Macros = macroLibrary;
             bindingList.Invalidate();
             btnButtonDefaults.Enabled = !isSavingInProgress && draft.HasCustomBindings();
+            if (macroList != null && macroLibrary != null)
+            {
+                macroList.Profile = draft;
+                macroList.Items = macroLibrary.Items;
+                macroList.Invalidate();
+            }
+            UpdateMacroButtonsState();
+        }
+
+        private void UpdateMacroButtonsState()
+        {
+            if (!uiBuilt || btnEditMacro == null) return;
+            bool hasSel = macroList != null && macroList.SelectedItem != null;
+            btnNewMacro.Enabled = !isSavingInProgress;
+            btnEditMacro.Enabled = !isSavingInProgress && hasSel;
+            btnDupMacro.Enabled = !isSavingInProgress && hasSel;
+            btnDelMacro.Enabled = !isSavingInProgress && hasSel;
         }
 
         private void OnDraftChanged()
@@ -4889,8 +6477,11 @@ namespace RedgearA20ControlCenter
         {
             if (!uiBuilt) return;
             btnPreview.Enabled = btnSave.Enabled = btnFactoryReset.Enabled = bindingList.Enabled = !busy;
+            if (btnLedOff != null) btnLedOff.Enabled = !busy;
             btnButtonDefaults.Enabled = !busy && draft != null && draft.HasCustomBindings();
             btnTestDpi.Enabled = !busy && tglDpi.Checked;
+            if (macroList != null) macroList.Enabled = !busy;
+            UpdateMacroButtonsState();
             UseWaitCursor = busy;
         }
 
@@ -4899,6 +6490,8 @@ namespace RedgearA20ControlCenter
             if (hero == null) return;
             hero.Connected = connected;
             hero.Invalidate(true);
+            if (pnlProfiles != null) pnlProfiles.Invalidate(true);
+            if (pnlRight != null) pnlRight.Invalidate(true);
         }
 
         private static string FormatHexColor(Color c)
@@ -4940,6 +6533,8 @@ namespace RedgearA20ControlCenter
                     hero.Led = c;
                     hero.Readout = FormatHexColor(c) + " · " + ProfileListView.Describe(draft);
                     hero.Invalidate(true);
+                    if (pnlProfiles != null) pnlProfiles.Invalidate(true);
+                    if (pnlRight != null) pnlRight.Invalidate(true);
                 };
                 if (f.ShowDialog(this) == DialogResult.OK)
                 {
@@ -5296,7 +6891,19 @@ namespace RedgearA20ControlCenter
             if (draft != null) draft.ThemePref = pref;
             string err;
             currentProfile.Save(out err);
-            if (Theme.ResolveDark(pref) != Theme.IsDark) ScheduleRebuild();
+            if (Theme.ResolveMode(pref) != Theme.ResolvedMode) ScheduleRebuild();
+        }
+
+        private void SetFullUiGradient(bool on)
+        {
+            if (currentProfile.FullUiGradient == on) return;
+            currentProfile.FullUiGradient = on;
+            if (draft != null) draft.FullUiGradient = on;
+            string err;
+            currentProfile.Save(out err);
+            if (hero != null) { hero.FullUiGradient = on; hero.Invalidate(true); }
+            if (pnlProfiles != null) pnlProfiles.Invalidate(true);
+            if (pnlRight != null) pnlRight.Invalidate(true);
         }
 
         private void ConfirmExitDriver()
@@ -5327,7 +6934,7 @@ namespace RedgearA20ControlCenter
         {
             if (lblUpdateStatus != null)
             {
-                string installed = "Installed " + UpdateManager.Display(UpdateManager.CurrentVersion);
+                string installed = "Installed " + UpdateManager.CurrentDisplay;
                 lblUpdateStatus.Text = pendingUpdate != null
                     ? installed + " · " + UpdateManager.Display(pendingUpdate.Version) + " available"
                     : installed + " · stable channel";
@@ -5463,56 +7070,76 @@ namespace RedgearA20ControlCenter
                     "--- Applying Verified Settings to RAM (No EEPROM Write) ---",
                     p.CommitToFlash ? Color.FromArgb(255, 215, 0) : Color.FromArgb(255, 220, 100));
 
-                // 1. Calculate Active-Low PWM values (with defensive bounds clamping)
-                int safeBrightness = Math.Max(0, Math.Min(100, p.Brightness));
-                float b = safeBrightness / 100.0f;
-                int rStep = Math.Max(0, Math.Min(15, (int)Math.Round((p.Color.R / 255.0f) * b * 15.0f)));
-                int gStep = Math.Max(0, Math.Min(15, (int)Math.Round((p.Color.G / 255.0f) * b * 15.0f)));
-                int bStep = Math.Max(0, Math.Min(15, (int)Math.Round((p.Color.B / 255.0f) * b * 15.0f)));
-
-                byte rInv = (byte)((15 - rStep) & 0x0F);
-                byte gInv = (byte)((15 - gStep) & 0x0F);
-                byte bInv = (byte)((15 - bStep) & 0x0F);
-
-                logCallback(string.Format("Active-Low PWM Steps: R={0}/15 (0x{1:X}) G={2}/15 (0x{3:X}) B={4}/15 (0x{5:X})",
-                    rStep, rInv, gStep, gInv, bStep, bInv), Color.FromArgb(180, 180, 200));
-
-                // 2. Transmit Command 0x14 across all 6 DPI stages
-                for (byte stage = 0; stage < 6; stage++)
+                if (p.LedOff)
                 {
-                    byte b2 = (byte)(((stage & 0x07) << 5) | (gInv & 0x0F));
-                    byte b3 = (byte)(((rInv & 0x0F) << 4) | (bInv & 0x0F));
-                    byte[] packet = new byte[] { HidTransport.REPORT_ID, 0x14, b2, b3, 0x00, 0x00, 0x00, 0x00 };
-
+                    // Set LED Off Mode (0x87) with Command 0x13
+                    byte[] offPacket = new byte[] { HidTransport.REPORT_ID, 0x13, 0x7F, 0x87, 0x00, 0x00, 0x00, 0x00 };
                     int win32Err;
                     string err;
-                    bool ok = HidTransport.SendSinglePacket(devicePath, packet, out win32Err, out err);
+                    bool ok = HidTransport.SendSinglePacket(devicePath, offPacket, out win32Err, out err);
                     if (!ok)
                     {
-                        logCallback(string.Format("Cmd 0x14 [Stage {0}]: {1} -> FAIL ({2})", stage, FormatHex(packet), err), Color.FromArgb(255, 80, 80));
+                        logCallback(string.Format("Cmd 0x13 [Mode 0x87 LED Off]: {0} -> FAIL ({1})", FormatHex(offPacket), err), Color.FromArgb(255, 80, 80));
                         return new PipelineResult { Success = false, FailingPacketIndex = packetIndex, Win32ErrorCode = win32Err, ErrorMessage = err };
                     }
 
-                    logCallback(string.Format("Cmd 0x14 [Stage {0}]: {1} -> OK", stage, FormatHex(packet)), Color.FromArgb(80, 230, 130));
+                    logCallback(string.Format("Cmd 0x13 [Mode 0x87 LED Off]: {0} -> OK", FormatHex(offPacket)), Color.FromArgb(80, 230, 130));
                     packetIndex++;
                     Thread.Sleep(50);
                 }
-
-                // 3. Set Static Solid Mode with Command 0x13
-                byte[] modePacket = new byte[] { HidTransport.REPORT_ID, 0x13, 0x7F, 0x86, 0x00, 0x00, 0x00, 0x00 };
+                else
                 {
-                    int win32Err;
-                    string err;
-                    bool ok = HidTransport.SendSinglePacket(devicePath, modePacket, out win32Err, out err);
-                    if (!ok)
+                    // 1. Calculate Active-Low PWM values (with defensive bounds clamping)
+                    int safeBrightness = Math.Max(0, Math.Min(100, p.Brightness));
+                    float b = safeBrightness / 100.0f;
+                    int rStep = Math.Max(0, Math.Min(15, (int)Math.Round((p.Color.R / 255.0f) * b * 15.0f)));
+                    int gStep = Math.Max(0, Math.Min(15, (int)Math.Round((p.Color.G / 255.0f) * b * 15.0f)));
+                    int bStep = Math.Max(0, Math.Min(15, (int)Math.Round((p.Color.B / 255.0f) * b * 15.0f)));
+
+                    byte rInv = (byte)((15 - rStep) & 0x0F);
+                    byte gInv = (byte)((15 - gStep) & 0x0F);
+                    byte bInv = (byte)((15 - bStep) & 0x0F);
+
+                    logCallback(string.Format("Active-Low PWM Steps: R={0}/15 (0x{1:X}) G={2}/15 (0x{3:X}) B={4}/15 (0x{5:X})",
+                        rStep, rInv, gStep, gInv, bStep, bInv), Color.FromArgb(180, 180, 200));
+
+                    // 2. Transmit Command 0x14 across all 6 DPI stages
+                    for (byte stage = 0; stage < 6; stage++)
                     {
-                        logCallback(string.Format("Cmd 0x13 [Mode 0x86 Static]: {0} -> FAIL ({1})", FormatHex(modePacket), err), Color.FromArgb(255, 80, 80));
-                        return new PipelineResult { Success = false, FailingPacketIndex = packetIndex, Win32ErrorCode = win32Err, ErrorMessage = err };
+                        byte b2 = (byte)(((stage & 0x07) << 5) | (gInv & 0x0F));
+                        byte b3 = (byte)(((rInv & 0x0F) << 4) | (bInv & 0x0F));
+                        byte[] packet = new byte[] { HidTransport.REPORT_ID, 0x14, b2, b3, 0x00, 0x00, 0x00, 0x00 };
+
+                        int win32Err;
+                        string err;
+                        bool ok = HidTransport.SendSinglePacket(devicePath, packet, out win32Err, out err);
+                        if (!ok)
+                        {
+                            logCallback(string.Format("Cmd 0x14 [Stage {0}]: {1} -> FAIL ({2})", stage, FormatHex(packet), err), Color.FromArgb(255, 80, 80));
+                            return new PipelineResult { Success = false, FailingPacketIndex = packetIndex, Win32ErrorCode = win32Err, ErrorMessage = err };
+                        }
+
+                        logCallback(string.Format("Cmd 0x14 [Stage {0}]: {1} -> OK", stage, FormatHex(packet)), Color.FromArgb(80, 230, 130));
+                        packetIndex++;
+                        Thread.Sleep(50);
                     }
 
-                    logCallback(string.Format("Cmd 0x13 [Mode 0x86 Static]: {0} -> OK", FormatHex(modePacket)), Color.FromArgb(80, 230, 130));
-                    packetIndex++;
-                    Thread.Sleep(50);
+                    // 3. Set Static Solid Mode with Command 0x13
+                    byte[] modePacket = new byte[] { HidTransport.REPORT_ID, 0x13, 0x7F, 0x86, 0x00, 0x00, 0x00, 0x00 };
+                    {
+                        int win32Err;
+                        string err;
+                        bool ok = HidTransport.SendSinglePacket(devicePath, modePacket, out win32Err, out err);
+                        if (!ok)
+                        {
+                            logCallback(string.Format("Cmd 0x13 [Mode 0x86 Static]: {0} -> FAIL ({1})", FormatHex(modePacket), err), Color.FromArgb(255, 80, 80));
+                            return new PipelineResult { Success = false, FailingPacketIndex = packetIndex, Win32ErrorCode = win32Err, ErrorMessage = err };
+                        }
+
+                        logCallback(string.Format("Cmd 0x13 [Mode 0x86 Static]: {0} -> OK", FormatHex(modePacket)), Color.FromArgb(80, 230, 130));
+                        packetIndex++;
+                        Thread.Sleep(50);
+                    }
                 }
 
                 // 4. If SendDpi enabled, transmit Command 0x09
@@ -5722,14 +7349,17 @@ namespace RedgearA20ControlCenter
             }
 
             // Snapshot everything before the first await: the editor may keep changing the draft.
-            ButtonBinding[] binds = profile.GetBindingsToTransmit(true, !freshDevice);
+            MacroLibrary activeMacroLib = macroLibrary ?? MacroLibrary.Load();
+            ButtonBinding[] binds = profile.GetBindingsToTransmit(true, !freshDevice, activeMacroLib);
             Dictionary<byte, KeyShortcut> shortcuts = profile.GetActiveShortcuts();
-            binds = AddStaleShortcutResets(binds, shortcuts);
+            Dictionary<byte, MacroDefinition> macros = profile.GetActiveMacros(activeMacroLib);
+            binds = AddStaleShortcutResets(binds, shortcuts, macros);
 
             SaveParameters p = new SaveParameters
             {
                 Color = ParseColor(profile.HexColor),
                 Brightness = Math.Max(5, Math.Min(100, profile.Brightness)),
+                LedOff = profile.LedOff,
                 ActiveDpiIndex = (byte)Math.Max(0, Math.Min(5, profile.ActiveDpiStage)),
                 DpiMask = 0x3F,
                 CommitToFlash = false, // Volatile RAM - Instant A704 registers
@@ -5749,7 +7379,7 @@ namespace RedgearA20ControlCenter
                 PipelineResult res = await Task.Run(() => ExecuteHardwarePipeline(targetPath, p, logger));
                 if (res.Success)
                 {
-                    ShortcutEngine.Configure(shortcuts, targetPath);
+                    ShortcutEngine.Configure(shortcuts, macros, targetPath);
                     if (!silent)
                     {
                         Log("✅ Applied to mouse successfully! (Volatile RAM registers updated).", Color.FromArgb(140, 240, 255));
@@ -6000,7 +7630,10 @@ namespace RedgearA20ControlCenter
         {
             ButtonMap.ButtonInfo info = ButtonMap.Find(id);
             if (draft == null || info == null || info.Locked || isSavingInProgress) return;
+            if (macroLibrary == null) macroLibrary = MacroLibrary.Load();
             ButtonAction current = draft.GetBinding(id);
+            string currentMacroId;
+            bool isMacro = draft.TryGetMacroId(id, out currentMacroId);
             ContextMenuStrip m = UiMenuRenderer.Create();
             m.ShowCheckMargin = true;
             ButtonAction[] actions = ButtonMap.Selectable;
@@ -6008,19 +7641,243 @@ namespace RedgearA20ControlCenter
             {
                 ButtonAction a = actions[i];
                 if (a == ButtonAction.Disabled || a == ButtonAction.Shortcut) m.Items.Add(new ToolStripSeparator());
+                if (a == ButtonAction.Disabled) AddMacroSubmenu(m, id, isMacro, currentMacroId);
+
                 string text = ButtonMap.Describe(a);
                 KeyShortcut ks;
-                if (a == ButtonAction.Shortcut && current == a && draft.TryGetShortcut(id, out ks)) text = "Keyboard Shortcut: " + KeyShortcuts.Describe(ks) + "…";
+                if (a == ButtonAction.Shortcut && current == a && !isMacro && draft.TryGetShortcut(id, out ks))
+                    text = "Keyboard Shortcut: " + KeyShortcuts.Describe(ks) + "…";
                 if (a == info.FactoryAction) text += "  (default)";
                 ToolStripMenuItem it = UiMenuRenderer.Item(m, text, delegate
                 {
                     if (a == ButtonAction.Shortcut) BeginInvoke(new Action(delegate { EditBindingShortcut(id); }));
                     else SetDraftBinding(id, a);
                 });
-                it.Checked = a == current;
+                it.Checked = a == current && !(a == ButtonAction.Shortcut && isMacro);
             }
             m.Closed += delegate { BeginInvoke(new Action(m.Dispose)); };
             m.Show(new Point(row.Right, row.Bottom), ToolStripDropDownDirection.BelowLeft);
+        }
+
+        private void AddMacroSubmenu(ContextMenuStrip parentMenu, byte buttonId, bool isMacro, string currentMacroId)
+        {
+            MacroDefinition activeM = isMacro && macroLibrary != null ? macroLibrary.Find(currentMacroId) : null;
+            string label = activeM != null ? ("Macro: " + activeM.Name) : "Macro";
+            ToolStripMenuItem macroMenu = new ToolStripMenuItem(label);
+            macroMenu.Padding = new Padding(Ui.S(6), Ui.S(4), Ui.S(6), Ui.S(4));
+            macroMenu.Checked = isMacro;
+
+            ToolStripDropDownMenu sub = macroMenu.DropDown as ToolStripDropDownMenu;
+            if (sub != null)
+            {
+                sub.Renderer = new UiMenuRenderer();
+                sub.Font = Ui.Body;
+                sub.ShowImageMargin = false;
+                sub.ShowCheckMargin = true;
+                sub.Padding = new Padding(0, Ui.S(4), 0, Ui.S(4));
+            }
+
+            bool addedAny = false;
+            if (macroLibrary != null)
+            {
+                for (int i = 0; i < macroLibrary.Items.Count; i++)
+                {
+                    MacroDefinition mac = macroLibrary.Items[i];
+                    if (mac == null || !mac.IsValid()) continue;
+                    addedAny = true;
+                    string macId = mac.Id;
+                    ToolStripMenuItem item = new ToolStripMenuItem(mac.Name + "  (" + mac.DescribeMode() + ")");
+                    item.Padding = new Padding(Ui.S(6), Ui.S(4), Ui.S(6), Ui.S(4));
+                    item.Checked = isMacro && string.Equals(currentMacroId, macId, StringComparison.OrdinalIgnoreCase);
+                    item.Click += delegate { AssignMacroToButton(buttonId, macId); };
+                    macroMenu.DropDownItems.Add(item);
+                }
+            }
+            if (addedAny) macroMenu.DropDownItems.Add(new ToolStripSeparator());
+            ToolStripMenuItem newItem = new ToolStripMenuItem("New macro…");
+            newItem.Padding = new Padding(Ui.S(6), Ui.S(4), Ui.S(6), Ui.S(4));
+            newItem.Click += delegate { BeginInvoke(new Action(delegate { CreateAndAssignMacro(buttonId); })); };
+            macroMenu.DropDownItems.Add(newItem);
+
+            parentMenu.Items.Add(macroMenu);
+        }
+
+        private void AssignMacroToButton(byte buttonId, string macroId)
+        {
+            if (draft == null || macroLibrary == null) return;
+            MacroDefinition m = macroLibrary.Find(macroId);
+            if (m == null || !m.IsValid()) return;
+            draft.SetMacro(buttonId, m.Id);
+            OnDraftChanged();
+        }
+
+        private void CreateAndAssignMacro(byte buttonId)
+        {
+            if (draft == null || isSavingInProgress) return;
+            if (macroLibrary == null) macroLibrary = MacroLibrary.Load();
+            MacroDefinition seed = new MacroDefinition { Id = ProfileLibrary.NewId(), Name = macroLibrary.UniqueName("Macro") };
+            using (MacroEditorForm ed = new MacroEditorForm(seed, true))
+            {
+                if (ed.ShowDialog(this) != DialogResult.OK) return;
+                string err;
+                if (!macroLibrary.Add(ed.Result, out err))
+                {
+                    MessageBox.Show(this, "Failed to save macro:\n\n" + err, "Macro Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    return;
+                }
+                AssignMacroToButton(buttonId, ed.Result.Id);
+                if (macroList != null) macroList.RefreshItems(ed.Result.Id);
+                RefreshDraftState();
+            }
+        }
+
+        // ─── MACROS TAB ACTIONS ───
+        private void NewMacro()
+        {
+            if (isSavingInProgress) return;
+            if (macroLibrary == null) macroLibrary = MacroLibrary.Load();
+            MacroDefinition seed = new MacroDefinition { Id = ProfileLibrary.NewId(), Name = macroLibrary.UniqueName("Macro") };
+            using (MacroEditorForm ed = new MacroEditorForm(seed, true))
+            {
+                if (ed.ShowDialog(this) != DialogResult.OK) return;
+                string err;
+                if (!macroLibrary.Add(ed.Result, out err))
+                {
+                    MessageBox.Show(this, "Failed to save macro:\n\n" + err, "Macro Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    return;
+                }
+                if (macroList != null) { macroList.Items = macroLibrary.Items; macroList.RefreshItems(ed.Result.Id); }
+                Log(string.Format("Created macro \"{0}\" ({1})", ed.Result.Name, ed.Result.DescribeSummary()), Theme.Accent);
+                RefreshDraftState();
+            }
+        }
+
+        private void EditMacro(string id)
+        {
+            if (isSavingInProgress || macroLibrary == null) return;
+            MacroDefinition existing = macroLibrary.Find(id);
+            if (existing == null) return;
+            using (MacroEditorForm ed = new MacroEditorForm(existing.Clone(), false))
+            {
+                if (ed.ShowDialog(this) != DialogResult.OK) return;
+                existing.Name = ed.Result.Name;
+                existing.RepeatMode = ed.Result.RepeatMode;
+                existing.Steps = ed.Result.Steps;
+                string err;
+                if (!macroLibrary.Write(existing, out err))
+                {
+                    MessageBox.Show(this, "Failed to save macro:\n\n" + err, "Macro Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    return;
+                }
+                if (macroList != null) macroList.RefreshItems(existing.Id);
+                RefreshDraftState();
+                ReapplyActiveMacrosIfRunning(existing.Id);
+                Log(string.Format("Updated macro \"{0}\" ({1})", existing.Name, existing.DescribeSummary()), Theme.Accent);
+            }
+        }
+
+        private void DuplicateMacro(string id)
+        {
+            if (isSavingInProgress || macroLibrary == null) return;
+            MacroDefinition src = macroLibrary.Find(id);
+            if (src == null) return;
+            MacroDefinition copy = src.Clone();
+            copy.Id = ProfileLibrary.NewId();
+            string baseName = AppProfile.SanitizeName(src.Name);
+            if (baseName.Length > MacroDefinition.MAX_NAME_LENGTH - 5) baseName = baseName.Substring(0, MacroDefinition.MAX_NAME_LENGTH - 5).Trim();
+            string name = baseName + " copy";
+            bool taken = false;
+            for (int i = 0; i < macroLibrary.Items.Count; i++)
+                if (string.Equals(macroLibrary.Items[i].Name, name, StringComparison.OrdinalIgnoreCase)) taken = true;
+            copy.Name = taken ? macroLibrary.UniqueName(name) : name;
+            string err;
+            if (!macroLibrary.Add(copy, out err))
+            {
+                MessageBox.Show(this, "Failed to duplicate macro:\n\n" + err, "Macro Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return;
+            }
+            if (macroList != null) macroList.RefreshItems(copy.Id);
+            RefreshDraftState();
+        }
+
+        private async void DeleteMacro(string id)
+        {
+            if (isSavingInProgress || macroLibrary == null) return;
+            MacroDefinition m = macroLibrary.Find(id);
+            if (m == null) return;
+            if (MessageBox.Show(this, string.Format("Delete macro \"{0}\"? Any mouse button assigned to it will revert to its default action.", m.Name),
+                "Delete Macro", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+
+            macroLibrary.Delete(id);
+            bool touchedDraft = ClearMacroReferences(draft, id);
+            bool touchedSaved = ClearMacroReferences(currentProfile, id);
+            if (touchedSaved)
+            {
+                string err;
+                currentProfile.Save(out err);
+                if (library != null)
+                {
+                    AppProfile entry = library.Find(currentProfile.Id);
+                    if (entry != null) { entry.CopySettingsFrom(currentProfile); library.Write(entry, out err); }
+                }
+            }
+            if (macroList != null) macroList.RefreshItems();
+            if (touchedDraft) OnDraftChanged();
+            else RefreshDraftState();
+            if (touchedSaved && !string.IsNullOrEmpty(cachedDevicePath))
+            {
+                await ApplyProfileAsync(currentProfile, true);
+            }
+            Log(string.Format("Deleted macro \"{0}\"", m.Name), Theme.TextSecondary);
+        }
+
+        private static bool ClearMacroReferences(AppProfile profile, string macroId)
+        {
+            if (profile == null || string.IsNullOrEmpty(macroId)) return false;
+            bool changed = false;
+            ButtonMap.ButtonInfo[] all = ButtonMap.All;
+            for (int i = 0; i < all.Length; i++)
+            {
+                string mid;
+                if (!all[i].Locked && profile.TryGetMacroId(all[i].Id, out mid) && string.Equals(mid, macroId, StringComparison.OrdinalIgnoreCase))
+                {
+                    profile.SetBinding(all[i].Id, all[i].FactoryAction);
+                    if (profile.MacroIds != null) profile.MacroIds.Remove(all[i].Id);
+                    changed = true;
+                }
+            }
+            return changed;
+        }
+
+        private void ReapplyActiveMacrosIfRunning(string macroId)
+        {
+            if (string.IsNullOrEmpty(cachedDevicePath) || currentProfile == null || macroLibrary == null) return;
+            bool used = false;
+            ButtonMap.ButtonInfo[] all = ButtonMap.All;
+            for (int i = 0; i < all.Length; i++)
+            {
+                string mid;
+                if (!all[i].Locked && currentProfile.TryGetMacroId(all[i].Id, out mid) && string.Equals(mid, macroId, StringComparison.OrdinalIgnoreCase))
+                {
+                    used = true;
+                    break;
+                }
+            }
+            if (used) ShortcutEngine.Configure(currentProfile.GetActiveShortcuts(), currentProfile.GetActiveMacros(macroLibrary), cachedDevicePath);
+        }
+
+        private void ShowMacroMenu(string id, Point screen)
+        {
+            if (macroLibrary == null) return;
+            ContextMenuStrip m = UiMenuRenderer.Create();
+            UiMenuRenderer.Item(m, "Edit…", delegate { EditMacro(id); }).Enabled = !isSavingInProgress;
+            UiMenuRenderer.Item(m, "Duplicate", delegate { DuplicateMacro(id); }).Enabled = !isSavingInProgress;
+            m.Items.Add(new ToolStripSeparator());
+            ToolStripMenuItem del = UiMenuRenderer.Item(m, "Delete", delegate { DeleteMacro(id); });
+            del.Tag = "danger";
+            del.Enabled = !isSavingInProgress;
+            m.Closed += delegate { BeginInvoke(new Action(m.Dispose)); };
+            m.Show(screen);
         }
 
         private void SetDraftBinding(byte id, ButtonAction a)
@@ -6055,13 +7912,13 @@ namespace RedgearA20ControlCenter
         }
 
         // A button the listener currently serves (e.g. from an unsaved preview) but which the
-        // profile no longer binds to Shortcut gets an explicit factory reset, so it can't go dead.
-        private static ButtonBinding[] AddStaleShortcutResets(ButtonBinding[] binds, Dictionary<byte, KeyShortcut> keep)
+        // profile no longer binds to Shortcut/Macro gets an explicit factory reset, so it can't go dead.
+        private static ButtonBinding[] AddStaleShortcutResets(ButtonBinding[] binds, Dictionary<byte, KeyShortcut> keepShortcuts, Dictionary<byte, MacroDefinition> keepMacros)
         {
             List<ButtonBinding> list = new List<ButtonBinding>(binds);
             foreach (byte id in ShortcutEngine.ActiveButtonIds())
             {
-                if (keep.ContainsKey(id)) continue;
+                if (keepShortcuts.ContainsKey(id) || (keepMacros != null && keepMacros.ContainsKey(id))) continue;
                 bool listed = false;
                 for (int i = 0; i < list.Count; i++) if (list[i].ButtonId == id) listed = true;
                 ButtonMap.ButtonInfo info = ButtonMap.Find(id);
@@ -6127,6 +7984,7 @@ namespace RedgearA20ControlCenter
                 {
                     Color = color,
                     Brightness = profile.Brightness,
+                    LedOff = profile.LedOff,
                     ActiveDpiIndex = (byte)Math.Max(0, Math.Min(5, profile.ActiveDpiStage)),
                     DpiMask = 0x3F,
                     CommitToFlash = false,
@@ -7390,6 +9248,677 @@ namespace RedgearA20ControlCenter
         {
             base.OnShown(e);
             plane.Focus();
+        }
+    }
+
+    // ─── Macro editor & step list ───
+    public class MacroStepListView : Control
+    {
+        public readonly List<MacroStep> Steps = new List<MacroStep>();
+        private int selectedIndex = -1, hoverIndex = -1, scrollY = 0;
+
+        public event EventHandler SelectedIndexChanged;
+        public event Action<int> EditRequested;
+        public event Action<int> DeleteRequested;
+
+        public MacroStepListView()
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw | ControlStyles.Selectable, true);
+            TabStop = true;
+            AccessibleRole = AccessibleRole.List;
+            AccessibleName = "Macro steps";
+        }
+
+        public int SelectedIndex
+        {
+            get { return selectedIndex; }
+            set
+            {
+                int v = Steps.Count == 0 ? -1 : Math.Max(-1, Math.Min(Steps.Count - 1, value));
+                if (v == selectedIndex) return;
+                selectedIndex = v;
+                Invalidate();
+                if (SelectedIndexChanged != null) SelectedIndexChanged(this, EventArgs.Empty);
+            }
+        }
+
+        private int RowH { get { return Ui.S(34); } }
+        private int ContentHeight { get { return Steps.Count * RowH + Ui.S(8); } }
+        private Rectangle RowRect(int i) { return new Rectangle(Ui.S(6), Ui.S(4) + i * RowH - scrollY, Width - Ui.S(12), RowH); }
+
+        private int IndexAt(Point p)
+        {
+            for (int i = 0; i < Steps.Count; i++) if (RowRect(i).Contains(p)) return i;
+            return -1;
+        }
+
+        public void RefreshList(int selectIdx)
+        {
+            if (Steps.Count == 0) selectedIndex = -1;
+            else selectedIndex = Math.Max(0, Math.Min(Steps.Count - 1, selectIdx));
+            EnsureVisible(selectedIndex);
+            ClampScroll();
+            Invalidate();
+            if (SelectedIndexChanged != null) SelectedIndexChanged(this, EventArgs.Empty);
+        }
+
+        public void EnsureVisible(int i)
+        {
+            if (i < 0 || i >= Steps.Count) return;
+            Rectangle r = RowRect(i);
+            if (r.Top < Ui.S(4)) scrollY += r.Top - Ui.S(4);
+            else if (r.Bottom > Height - Ui.S(4)) scrollY += r.Bottom - Height + Ui.S(4);
+            ClampScroll();
+            Invalidate();
+        }
+
+        private void ClampScroll() { scrollY = Math.Max(0, Math.Min(scrollY, Math.Max(0, ContentHeight - Height))); }
+
+        protected override void OnMouseWheel(MouseEventArgs e)
+        {
+            scrollY -= e.Delta / 120 * RowH;
+            ClampScroll();
+            Invalidate();
+            base.OnMouseWheel(e);
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            int h = IndexAt(e.Location);
+            if (h != hoverIndex) { hoverIndex = h; Invalidate(); }
+            Cursor = h >= 0 ? Cursors.Hand : Cursors.Default;
+            base.OnMouseMove(e);
+        }
+
+        protected override void OnMouseLeave(EventArgs e) { hoverIndex = -1; Invalidate(); base.OnMouseLeave(e); }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            base.OnMouseDown(e);
+            Focus();
+            int i = IndexAt(e.Location);
+            if (i >= 0) SelectedIndex = i;
+        }
+
+        protected override void OnDoubleClick(EventArgs e)
+        {
+            base.OnDoubleClick(e);
+            int i = IndexAt(PointToClient(Cursor.Position));
+            if (i >= 0 && EditRequested != null) EditRequested(i);
+        }
+
+        protected override bool IsInputKey(Keys keyData)
+        {
+            Keys k = keyData & Keys.KeyCode;
+            return k == Keys.Up || k == Keys.Down || base.IsInputKey(keyData);
+        }
+
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            if (Steps.Count == 0) { base.OnKeyDown(e); return; }
+            if (e.KeyCode == Keys.Up) { SelectedIndex = Math.Max(0, selectedIndex - 1); EnsureVisible(selectedIndex); e.Handled = true; }
+            else if (e.KeyCode == Keys.Down) { SelectedIndex = Math.Min(Steps.Count - 1, selectedIndex + 1); EnsureVisible(selectedIndex); e.Handled = true; }
+            else if (e.KeyCode == Keys.Enter && selectedIndex >= 0 && EditRequested != null) { EditRequested(selectedIndex); e.Handled = true; }
+            else if (e.KeyCode == Keys.Delete && selectedIndex >= 0 && DeleteRequested != null) { DeleteRequested(selectedIndex); e.Handled = true; }
+            base.OnKeyDown(e);
+        }
+
+        protected override void OnGotFocus(EventArgs e) { Invalidate(); base.OnGotFocus(e); }
+        protected override void OnLostFocus(EventArgs e) { Invalidate(); base.OnLostFocus(e); }
+        protected override void OnResize(EventArgs e) { ClampScroll(); base.OnResize(e); }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            Ui.PaintParentBackground(this, g);
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            RectangleF outer = new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f);
+            Ui.FillRound(g, Color.FromArgb(200, Theme.Surface), outer, Ui.Sf(8));
+            Ui.DrawRound(g, Theme.Border, outer, Ui.Sf(8), 1f);
+
+            if (Steps.Count == 0)
+            {
+                Ui.Text(g, "No steps yet. Click Record or use + Key / + Mouse / + Delay below.", Ui.Body, ClientRectangle, Theme.TextMuted,
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.WordBreak);
+                return;
+            }
+
+            Region prev = g.Clip;
+            g.SetClip(new Rectangle(Ui.S(2), Ui.S(2), Width - Ui.S(4), Height - Ui.S(4)));
+            for (int i = 0; i < Steps.Count; i++)
+            {
+                Rectangle row = RowRect(i);
+                if (row.Bottom < 0 || row.Top > Height) continue;
+                bool sel = i == selectedIndex;
+                bool hov = i == hoverIndex;
+                RectangleF rf = new RectangleF(row.X + 0.5f, row.Y + 0.5f, row.Width - 1f, row.Height - 1f);
+                if (sel)
+                {
+                    Ui.FillRound(g, Theme.AccentDim, rf, Ui.Sf(5));
+                    Ui.DrawRound(g, Theme.Accent, rf, Ui.Sf(5), 1f);
+                }
+                else if (hov)
+                {
+                    Ui.FillRound(g, Theme.SurfaceHover, rf, Ui.Sf(5));
+                }
+
+                MacroStep st = Steps[i];
+                string idxText = (i + 1).ToString(CultureInfo.InvariantCulture) + ".";
+                Ui.Text(g, idxText, Ui.Small, new Rectangle(row.X + Ui.S(8), row.Y, Ui.S(28), row.Height), Theme.TextMuted,
+                    TextFormatFlags.VerticalCenter | TextFormatFlags.Right | TextFormatFlags.SingleLine);
+
+                Color badge = st.Kind == MacroStepKind.Delay ? Theme.Warning : (st.Kind >= MacroStepKind.MouseClick ? Color.FromArgb(96, 165, 250) : Theme.Accent);
+                using (SolidBrush b = new SolidBrush(badge))
+                    g.FillEllipse(b, row.X + Ui.Sf(44), row.Y + (row.Height - Ui.Sf(7)) / 2f, Ui.Sf(7), Ui.Sf(7));
+
+                Ui.Text(g, st.Describe(), sel ? Ui.BodyBold : Ui.Body, new Rectangle(row.X + Ui.S(60), row.Y, row.Width - Ui.S(68), row.Height),
+                    sel ? Theme.TextPrimary : (st.Kind == MacroStepKind.Delay ? Theme.TextSecondary : Theme.TextPrimary),
+                    TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis);
+            }
+            if (ContentHeight > Height && Height > 0)
+            {
+                float h = Math.Max(Ui.Sf(20), Height * Height / (float)ContentHeight);
+                float y = (Height - h) * scrollY / (float)Math.Max(1, ContentHeight - Height);
+                Ui.FillRound(g, Theme.SurfaceHover, new RectangleF(Width - Ui.Sf(6), y, Ui.Sf(3), h), Ui.Sf(1.5f));
+            }
+            g.Clip = prev;
+        }
+    }
+
+    public class DelayInputForm : Form
+    {
+        private readonly TextBox txtMs;
+        public int DelayMs;
+
+        public DelayInputForm(int initialMs)
+        {
+            Text = "Step Delay";
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = false;
+            MinimizeBox = false;
+            ShowInTaskbar = false;
+            StartPosition = FormStartPosition.CenterParent;
+            AutoScaleMode = AutoScaleMode.None;
+            ClientSize = new Size(Ui.S(300), Ui.S(172));
+            BackColor = Theme.Canvas;
+            ForeColor = Theme.TextPrimary;
+            Font = Ui.Body;
+
+            Label lbl = new Label { Text = "Delay duration (10 – 60000 ms)", Font = Ui.BodyBold, ForeColor = Theme.TextPrimary, Bounds = Ui.R(20, 18, 260, 22), BackColor = BackColor };
+            Controls.Add(lbl);
+
+            RoundPanel box = new RoundPanel { Bounds = Ui.R(20, 48, 160, 36), Fill = Theme.SurfaceElevated, Stroke = Theme.Border, BackColor = Theme.SurfaceElevated };
+            txtMs = new TextBox
+            {
+                BorderStyle = BorderStyle.None,
+                Font = Ui.Body,
+                BackColor = Theme.SurfaceElevated,
+                ForeColor = Theme.TextPrimary,
+                MaxLength = 5,
+                TextAlign = HorizontalAlignment.Center,
+                Text = Math.Max(MacroStep.MIN_DELAY_MS, Math.Min(MacroStep.MAX_DELAY_MS, initialMs)).ToString(CultureInfo.InvariantCulture)
+            };
+            txtMs.Bounds = new Rectangle(Ui.S(8), (Ui.S(36) - txtMs.PreferredHeight) / 2, Ui.S(144), txtMs.PreferredHeight);
+            txtMs.KeyPress += delegate(object s, KeyPressEventArgs e)
+            {
+                if (!char.IsDigit(e.KeyChar) && !char.IsControl(e.KeyChar)) e.Handled = true;
+            };
+            box.Controls.Add(txtMs);
+            Controls.Add(box);
+
+            Label unit = new Label { Text = "ms", Font = Ui.Body, ForeColor = Theme.TextSecondary, Bounds = Ui.R(188, 54, 40, 24), BackColor = BackColor };
+            Controls.Add(unit);
+
+            Panel footer = new Panel { Bounds = new Rectangle(0, Ui.S(108), ClientSize.Width, ClientSize.Height - Ui.S(108)), BackColor = Theme.Surface };
+            footer.Paint += delegate(object s, PaintEventArgs e) { using (Pen p = new Pen(Theme.Border)) e.Graphics.DrawLine(p, 0, 0, footer.Width, 0); };
+            Controls.Add(footer);
+
+            UiButton btnCancel = new UiButton(UiButtonKind.Secondary, "Cancel", null) { Bounds = Ui.R(76, 14, 96, 36), DialogResult = DialogResult.Cancel };
+            footer.Controls.Add(btnCancel);
+            UiButton btnOk = new UiButton(UiButtonKind.Primary, "Apply", Glyphs.Check) { Bounds = Ui.R(184, 14, 96, 36) };
+            btnOk.Click += delegate
+            {
+                int v;
+                if (!int.TryParse(txtMs.Text.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out v) || v < MacroStep.MIN_DELAY_MS || v > MacroStep.MAX_DELAY_MS)
+                {
+                    MessageBox.Show(this, "Enter a delay between 10 and 60000 ms.", "Invalid Delay", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    return;
+                }
+                DelayMs = v;
+                DialogResult = DialogResult.OK;
+            };
+            footer.Controls.Add(btnOk);
+            AcceptButton = btnOk;
+            CancelButton = btnCancel;
+        }
+
+        protected override void OnHandleCreated(EventArgs e) { base.OnHandleCreated(e); MainForm.ApplyDarkTitleBar(Handle); }
+        protected override void OnShown(EventArgs e) { base.OnShown(e); txtMs.Focus(); txtMs.SelectAll(); }
+    }
+
+    public class MacroEditorForm : Form
+    {
+        private class RecordMessageFilter : IMessageFilter
+        {
+            private readonly MacroEditorForm owner;
+            public RecordMessageFilter(MacroEditorForm owner) { this.owner = owner; }
+            public bool PreFilterMessage(ref Message m)
+            {
+                return owner.HandleRecordMessage(ref m);
+            }
+        }
+
+        private const int WM_KEYDOWN = 0x0100;
+        private const int WM_KEYUP = 0x0101;
+        private const int WM_SYSKEYDOWN = 0x0104;
+        private const int WM_SYSKEYUP = 0x0105;
+
+        [DllImport("user32.dll")]
+        private static extern short GetKeyState(int nVirtKey);
+
+        private readonly TextBox txtName;
+        private readonly UiSegmented segMode;
+        private readonly UiButton btnRecord, btnAddKey, btnAddMouse, btnAddDelay;
+        private readonly UiChip chipRecDelay;
+        private readonly MacroStepListView stepList;
+        private readonly UiButton btnUp, btnDown, btnEdit, btnRemove, btnClear, btnCancel, btnSave;
+        private readonly Label lblStatus;
+        private readonly RecordMessageFilter msgFilter;
+        private readonly Stopwatch recClock = new Stopwatch();
+        private bool isRecording = false;
+        private bool filterInstalled = false;
+
+        public MacroDefinition Result;
+
+        public MacroEditorForm(MacroDefinition initial, bool isNew)
+        {
+            MacroDefinition seed = initial != null ? initial.Clone() : new MacroDefinition();
+            Text = isNew ? "New Macro" : ("Edit Macro · " + seed.Name);
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = false;
+            MinimizeBox = false;
+            ShowInTaskbar = false;
+            StartPosition = FormStartPosition.CenterParent;
+            AutoScaleMode = AutoScaleMode.None;
+            ClientSize = new Size(Ui.S(520), Ui.S(568));
+            BackColor = Theme.Canvas;
+            ForeColor = Theme.TextPrimary;
+            Font = Ui.Body;
+            msgFilter = new RecordMessageFilter(this);
+
+            AddLabel("MACRO NAME", Ui.Caption, Theme.TextMuted, Ui.R(24, 16, 220, 16));
+            RoundPanel nameBox = new RoundPanel { Bounds = Ui.R(24, 36, 220, 36), Fill = Theme.SurfaceElevated, Stroke = Theme.Border, BackColor = Theme.SurfaceElevated };
+            txtName = new TextBox
+            {
+                BorderStyle = BorderStyle.None,
+                Font = Ui.Body,
+                BackColor = Theme.SurfaceElevated,
+                ForeColor = Theme.TextPrimary,
+                MaxLength = MacroDefinition.MAX_NAME_LENGTH,
+                Text = seed.Name ?? "Macro 1",
+                AccessibleName = "Macro name"
+            };
+            txtName.Bounds = new Rectangle(Ui.S(10), (Ui.S(36) - txtName.PreferredHeight) / 2, Ui.S(200), txtName.PreferredHeight);
+            txtName.TextChanged += delegate { UpdateUiState(); };
+            nameBox.Controls.Add(txtName);
+            Controls.Add(nameBox);
+
+            AddLabel("PLAYBACK MODE", Ui.Caption, Theme.TextMuted, Ui.R(258, 16, 238, 16));
+            segMode = new UiSegmented { Bounds = Ui.R(258, 36, 238, 36), AccessibleName = "Playback mode" };
+            segMode.Items = new string[] { "Run once", "While held", "Toggle" };
+            segMode.SelectedIndex = Math.Max(0, Math.Min(2, (int)seed.RepeatMode));
+            Controls.Add(segMode);
+
+            btnRecord = new UiButton(UiButtonKind.Warning, "Record Keys", Glyphs.Play) { Bounds = Ui.R(24, 88, 132, 34) };
+            btnRecord.Click += delegate { ToggleRecording(); };
+            Controls.Add(btnRecord);
+
+            chipRecDelay = new UiChip("Record delays") { Bounds = Ui.R(164, 89, 132, 32), Checked = true };
+            Controls.Add(chipRecDelay);
+
+            lblStatus = AddLabel("", Ui.Small, Theme.TextSecondary, Ui.R(304, 88, 192, 34));
+            lblStatus.TextAlign = ContentAlignment.MiddleRight;
+
+            stepList = new MacroStepListView { Bounds = Ui.R(24, 132, 472, 260) };
+            for (int i = 0; i < seed.Steps.Count; i++) stepList.Steps.Add(seed.Steps[i].Clone());
+            stepList.SelectedIndexChanged += delegate { UpdateUiState(); };
+            stepList.EditRequested += EditStepAt;
+            stepList.DeleteRequested += RemoveStepAt;
+            Controls.Add(stepList);
+
+            btnAddKey = new UiButton(UiButtonKind.Secondary, "+ Key", null) { Bounds = Ui.R(24, 404, 86, 34) };
+            btnAddKey.Click += ShowAddKeyMenu;
+            Controls.Add(btnAddKey);
+
+            btnAddMouse = new UiButton(UiButtonKind.Secondary, "+ Mouse", null) { Bounds = Ui.R(118, 404, 96, 34) };
+            btnAddMouse.Click += ShowAddMouseMenu;
+            Controls.Add(btnAddMouse);
+
+            btnAddDelay = new UiButton(UiButtonKind.Secondary, "+ Delay", Glyphs.Clock) { Bounds = Ui.R(222, 404, 96, 34) };
+            btnAddDelay.Click += delegate { AddDelayStep(); };
+            Controls.Add(btnAddDelay);
+
+            btnUp = new UiButton(UiButtonKind.Ghost, "", Glyphs.Up) { Bounds = Ui.R(334, 404, 34, 34), AccessibleName = "Move step up" };
+            btnUp.Click += delegate { MoveSelected(-1); };
+            Controls.Add(btnUp);
+
+            btnDown = new UiButton(UiButtonKind.Ghost, "", Glyphs.Down) { Bounds = Ui.R(370, 404, 34, 34), AccessibleName = "Move step down" };
+            btnDown.Click += delegate { MoveSelected(1); };
+            Controls.Add(btnDown);
+
+            btnEdit = new UiButton(UiButtonKind.Ghost, "", Glyphs.Edit) { Bounds = Ui.R(406, 404, 34, 34), AccessibleName = "Edit step" };
+            btnEdit.Click += delegate { if (stepList.SelectedIndex >= 0) EditStepAt(stepList.SelectedIndex); };
+            Controls.Add(btnEdit);
+
+            btnRemove = new UiButton(UiButtonKind.Ghost, "", Glyphs.Delete) { Bounds = Ui.R(442, 404, 34, 34), AccessibleName = "Remove step" };
+            btnRemove.Click += delegate { if (stepList.SelectedIndex >= 0) RemoveStepAt(stepList.SelectedIndex); };
+            Controls.Add(btnRemove);
+
+            btnClear = new UiButton(UiButtonKind.Ghost, "Clear", null) { Bounds = Ui.R(24, 448, 72, 30) };
+            btnClear.Click += delegate { stepList.Steps.Clear(); stepList.RefreshList(-1); UpdateUiState(); };
+            Controls.Add(btnClear);
+
+            AddLabel("Double-click any step to edit it. Keyboard steps use mouse USB HID (Cmd 0x15).", Ui.Small, Theme.TextMuted, Ui.R(102, 448, 394, 30))
+                .TextAlign = ContentAlignment.MiddleRight;
+
+            Panel footer = new Panel { Bounds = new Rectangle(0, Ui.S(500), ClientSize.Width, ClientSize.Height - Ui.S(500)), BackColor = Theme.Surface };
+            footer.Paint += delegate(object s, PaintEventArgs e) { using (Pen p = new Pen(Theme.Border)) e.Graphics.DrawLine(p, 0, 0, footer.Width, 0); };
+            Controls.Add(footer);
+
+            btnCancel = new UiButton(UiButtonKind.Secondary, "Cancel", null) { Bounds = Ui.R(276, 16, 102, 36), DialogResult = DialogResult.Cancel };
+            footer.Controls.Add(btnCancel);
+            btnSave = new UiButton(UiButtonKind.Primary, "Save Macro", Glyphs.Check) { Bounds = Ui.R(390, 16, 110, 36) };
+            btnSave.Click += delegate
+            {
+                StopRecording();
+                string name = AppProfile.SanitizeName(txtName.Text);
+                if (name.Length == 0 || stepList.Steps.Count == 0) return;
+                MacroDefinition res = seed.Clone();
+                res.Name = name;
+                res.RepeatMode = (MacroRepeatMode)Math.Max(0, Math.Min(2, segMode.SelectedIndex));
+                res.Steps = new List<MacroStep>();
+                for (int i = 0; i < stepList.Steps.Count; i++) res.Steps.Add(stepList.Steps[i].Clone());
+                Result = res;
+                DialogResult = DialogResult.OK;
+            };
+            footer.Controls.Add(btnSave);
+            AcceptButton = btnSave;
+            CancelButton = btnCancel;
+
+            stepList.RefreshList(stepList.Steps.Count > 0 ? 0 : -1);
+            UpdateUiState();
+        }
+
+        private Label AddLabel(string text, Font font, Color color, Rectangle bounds)
+        {
+            Label l = new Label { Text = text, Font = font, ForeColor = color, Bounds = bounds, AutoSize = false, UseMnemonic = false, BackColor = BackColor };
+            Controls.Add(l);
+            return l;
+        }
+
+        protected override void OnHandleCreated(EventArgs e) { base.OnHandleCreated(e); MainForm.ApplyDarkTitleBar(Handle); }
+
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            StopRecording();
+            base.OnFormClosing(e);
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            StopRecording();
+            base.Dispose(disposing);
+        }
+
+        private void ToggleRecording()
+        {
+            if (isRecording) StopRecording();
+            else StartRecording();
+        }
+
+        private void StartRecording()
+        {
+            if (isRecording) return;
+            if (stepList.Steps.Count >= MacroDefinition.MAX_STEPS)
+            {
+                MessageBox.Show(this, "A macro can have at most " + MacroDefinition.MAX_STEPS + " steps.", "Step Limit", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            isRecording = true;
+            recClock.Restart();
+            if (!filterInstalled)
+            {
+                Application.AddMessageFilter(msgFilter);
+                filterInstalled = true;
+            }
+            AcceptButton = null;
+            CancelButton = null;
+            btnRecord.Kind = UiButtonKind.Danger;
+            btnRecord.Glyph = Glyphs.Stop;
+            btnRecord.Text = "Stop Recording";
+            stepList.Focus();
+            UpdateUiState();
+        }
+
+        private void StopRecording()
+        {
+            if (filterInstalled)
+            {
+                Application.RemoveMessageFilter(msgFilter);
+                filterInstalled = false;
+            }
+            if (!isRecording) return;
+            isRecording = false;
+            recClock.Stop();
+            AcceptButton = btnSave;
+            CancelButton = btnCancel;
+            btnRecord.Kind = UiButtonKind.Warning;
+            btnRecord.Glyph = Glyphs.Play;
+            btnRecord.Text = "Record Keys";
+            UpdateUiState();
+        }
+
+        private static bool IsDownKey(int vk) { return (GetKeyState(vk) & 0x8000) != 0; }
+
+        private static byte ReadActiveModifiers()
+        {
+            byte m = 0;
+            if (IsDownKey(0x11)) m |= KeyShortcuts.MOD_CTRL;
+            if (IsDownKey(0x10)) m |= KeyShortcuts.MOD_SHIFT;
+            if (IsDownKey(0x12)) m |= KeyShortcuts.MOD_ALT;
+            if (IsDownKey(0x5B) || IsDownKey(0x5C)) m |= KeyShortcuts.MOD_WIN;
+            return m;
+        }
+
+        private bool HandleRecordMessage(ref Message m)
+        {
+            if (!isRecording || !Visible) return false;
+            bool isDown = m.Msg == WM_KEYDOWN || m.Msg == WM_SYSKEYDOWN;
+            bool isUp = m.Msg == WM_KEYUP || m.Msg == WM_SYSKEYUP;
+            if (!isDown && !isUp) return false;
+
+            // Ignore auto-repeat keydown events when holding a key
+            if (isDown && ((m.LParam.ToInt64() & 0x40000000L) != 0)) return true;
+
+            byte vk = (byte)((int)m.WParam.ToInt64() & 0xFF);
+            Keys k = (Keys)vk;
+            if (ShortcutCaptureBox.IsModifierKey(k)) return true;
+
+            byte mods = ReadActiveModifiers();
+            KeyShortcut ks = new KeyShortcut(mods, vk);
+            if (!KeyShortcuts.IsAllowed(ks)) return true;
+            if (stepList.Steps.Count >= MacroDefinition.MAX_STEPS) { StopRecording(); return true; }
+
+            long elapsed = recClock.ElapsedMilliseconds;
+            recClock.Restart();
+
+            if (chipRecDelay.Checked && elapsed >= MacroStep.MIN_DELAY_MS && stepList.Steps.Count > 0 && stepList.Steps.Count < MacroDefinition.MAX_STEPS)
+            {
+                int d = (int)Math.Min(MacroStep.MAX_DELAY_MS, elapsed);
+                stepList.Steps.Add(new MacroStep { Kind = MacroStepKind.Delay, DelayMs = d });
+            }
+
+            if (isDown)
+            {
+                stepList.Steps.Add(new MacroStep { Kind = MacroStepKind.KeyDown, Mods = mods, Vk = vk });
+            }
+            else
+            {
+                int last = stepList.Steps.Count - 1;
+                if (!chipRecDelay.Checked && last >= 0 && stepList.Steps[last].Kind == MacroStepKind.KeyDown && stepList.Steps[last].Vk == vk)
+                {
+                    stepList.Steps[last].Kind = MacroStepKind.KeyCombo;
+                }
+                else
+                {
+                    stepList.Steps.Add(new MacroStep { Kind = MacroStepKind.KeyUp, Mods = mods, Vk = vk });
+                }
+            }
+
+            stepList.RefreshList(stepList.Steps.Count - 1);
+            UpdateUiState();
+            return true;
+        }
+
+        private void ShowAddKeyMenu(object sender, EventArgs e)
+        {
+            ContextMenuStrip m = UiMenuRenderer.Create();
+            UiMenuRenderer.Item(m, "Key Press (Tap)…", delegate { AddKeyStep(MacroStepKind.KeyCombo); });
+            UiMenuRenderer.Item(m, "Key Down (Hold)…", delegate { AddKeyStep(MacroStepKind.KeyDown); });
+            UiMenuRenderer.Item(m, "Key Up (Release)…", delegate { AddKeyStep(MacroStepKind.KeyUp); });
+            m.Closed += delegate { BeginInvoke(new Action(m.Dispose)); };
+            m.Show(btnAddKey, new Point(0, btnAddKey.Height + Ui.S(4)));
+        }
+
+        private void AddKeyStep(MacroStepKind kind)
+        {
+            if (stepList.Steps.Count >= MacroDefinition.MAX_STEPS) return;
+            using (ShortcutPickerForm picker = new ShortcutPickerForm("Macro Step", new KeyShortcut()))
+            {
+                if (picker.ShowDialog(this) != DialogResult.OK) return;
+                KeyShortcut ks = picker.Result;
+                InsertStep(new MacroStep { Kind = kind, Mods = ks.Mods, Vk = ks.Vk });
+            }
+        }
+
+        private void ShowAddMouseMenu(object sender, EventArgs e)
+        {
+            ContextMenuStrip m = UiMenuRenderer.Create();
+            MacroMouseButton[] btns = { MacroMouseButton.Left, MacroMouseButton.Right, MacroMouseButton.Middle, MacroMouseButton.Back, MacroMouseButton.Forward };
+            for (int i = 0; i < btns.Length; i++)
+            {
+                MacroMouseButton b = btns[i];
+                UiMenuRenderer.Item(m, MacroStep.MouseButtonName(b) + " Click", delegate { InsertStep(new MacroStep { Kind = MacroStepKind.MouseClick, MouseButton = b }); });
+            }
+            m.Items.Add(new ToolStripSeparator());
+            for (int i = 0; i < btns.Length; i++)
+            {
+                MacroMouseButton b = btns[i];
+                UiMenuRenderer.Item(m, MacroStep.MouseButtonName(b) + " Down", delegate { InsertStep(new MacroStep { Kind = MacroStepKind.MouseDown, MouseButton = b }); });
+                UiMenuRenderer.Item(m, MacroStep.MouseButtonName(b) + " Up", delegate { InsertStep(new MacroStep { Kind = MacroStepKind.MouseUp, MouseButton = b }); });
+            }
+            m.Closed += delegate { BeginInvoke(new Action(m.Dispose)); };
+            m.Show(btnAddMouse, new Point(0, btnAddMouse.Height + Ui.S(4)));
+        }
+
+        private void AddDelayStep()
+        {
+            if (stepList.Steps.Count >= MacroDefinition.MAX_STEPS) return;
+            using (DelayInputForm f = new DelayInputForm(50))
+            {
+                if (f.ShowDialog(this) != DialogResult.OK) return;
+                InsertStep(new MacroStep { Kind = MacroStepKind.Delay, DelayMs = f.DelayMs });
+            }
+        }
+
+        private void InsertStep(MacroStep st)
+        {
+            if (stepList.Steps.Count >= MacroDefinition.MAX_STEPS) return;
+            int idx = stepList.SelectedIndex >= 0 ? stepList.SelectedIndex + 1 : stepList.Steps.Count;
+            stepList.Steps.Insert(idx, st);
+            stepList.RefreshList(idx);
+            UpdateUiState();
+        }
+
+        private void EditStepAt(int idx)
+        {
+            if (isRecording || idx < 0 || idx >= stepList.Steps.Count) return;
+            MacroStep st = stepList.Steps[idx];
+            if (st.Kind == MacroStepKind.Delay)
+            {
+                using (DelayInputForm f = new DelayInputForm(st.DelayMs))
+                {
+                    if (f.ShowDialog(this) != DialogResult.OK) return;
+                    st.DelayMs = f.DelayMs;
+                }
+                stepList.RefreshList(idx);
+                UpdateUiState();
+            }
+            else if (st.Kind == MacroStepKind.KeyCombo || st.Kind == MacroStepKind.KeyDown || st.Kind == MacroStepKind.KeyUp)
+            {
+                using (ShortcutPickerForm picker = new ShortcutPickerForm("Macro Step", new KeyShortcut(st.Mods, st.Vk)))
+                {
+                    if (picker.ShowDialog(this) != DialogResult.OK) return;
+                    KeyShortcut ks = picker.Result;
+                    st.Mods = ks.Mods;
+                    st.Vk = ks.Vk;
+                }
+                stepList.RefreshList(idx);
+                UpdateUiState();
+            }
+        }
+
+        private void MoveSelected(int delta)
+        {
+            int idx = stepList.SelectedIndex;
+            int next = idx + delta;
+            if (idx < 0 || next < 0 || next >= stepList.Steps.Count) return;
+            MacroStep tmp = stepList.Steps[idx];
+            stepList.Steps[idx] = stepList.Steps[next];
+            stepList.Steps[next] = tmp;
+            stepList.RefreshList(next);
+            UpdateUiState();
+        }
+
+        private void RemoveStepAt(int idx)
+        {
+            if (isRecording || idx < 0 || idx >= stepList.Steps.Count) return;
+            stepList.Steps.RemoveAt(idx);
+            stepList.RefreshList(Math.Min(idx, stepList.Steps.Count - 1));
+            UpdateUiState();
+        }
+
+        private void UpdateUiState()
+        {
+            int sel = stepList.SelectedIndex;
+            int count = stepList.Steps.Count;
+            bool editable = !isRecording;
+            txtName.Enabled = editable;
+            segMode.Enabled = editable;
+            chipRecDelay.Enabled = editable;
+            btnAddKey.Enabled = editable && count < MacroDefinition.MAX_STEPS;
+            btnAddMouse.Enabled = editable && count < MacroDefinition.MAX_STEPS;
+            btnAddDelay.Enabled = editable && count < MacroDefinition.MAX_STEPS;
+            btnUp.Enabled = editable && sel > 0;
+            btnDown.Enabled = editable && sel >= 0 && sel < count - 1;
+            MacroStep selStep = sel >= 0 && sel < count ? stepList.Steps[sel] : null;
+            btnEdit.Enabled = editable && selStep != null && selStep.Kind < MacroStepKind.MouseClick;
+            btnRemove.Enabled = editable && sel >= 0;
+            btnClear.Enabled = editable && count > 0;
+
+            bool validName = AppProfile.SanitizeName(txtName.Text).Length > 0;
+            btnSave.Enabled = editable && validName && count > 0;
+
+            if (isRecording)
+            {
+                lblStatus.Text = "Recording… press keys now";
+                lblStatus.ForeColor = Theme.Danger;
+            }
+            else
+            {
+                lblStatus.Text = count + " / " + MacroDefinition.MAX_STEPS + " steps";
+                lblStatus.ForeColor = Theme.TextSecondary;
+            }
         }
     }
 }
